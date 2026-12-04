@@ -11,6 +11,7 @@ from cloudinit.net import (
     network_manager,
     networkd,
     openbsd,
+    pfsense,
     renderer,
     sysconfig,
 )
@@ -18,6 +19,7 @@ from cloudinit.net import (
 NAME_TO_RENDERER = {
     "eni": eni,
     "freebsd": freebsd,
+    "pfsense": pfsense,
     "netbsd": netbsd,
     "netplan": netplan,
     "network-manager": network_manager,
@@ -32,6 +34,7 @@ DEFAULT_PRIORITY = [
     "netplan",
     "network-manager",
     "freebsd",
+    "pfsense",
     "netbsd",
     "openbsd",
     "networkd",
