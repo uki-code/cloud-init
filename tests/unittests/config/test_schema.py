@@ -1559,6 +1559,28 @@ class TestNetworkSchema:
             ),
             pytest.param(
                 {
+                    "version": 2,
+                    "ethernets": {
+                        "eno1": {
+                            "addresses": ["10.0.0.2/24"],
+                            "routes": [
+                                {
+                                    "to": "0.0.0.0/0",
+                                    "via": "10.0.1.1",
+                                    "metric": 100,
+                                    "on-link": True,
+                                }
+                            ],
+                        }
+                    },
+                },
+                SchemaType.NETWORK_CONFIG_V2,
+                does_not_raise(),
+                "",
+                id="net_v2_route_on_link",
+            ),
+            pytest.param(
+                {
                     "network": {
                         "version": 2,
                         "ethernets": {
