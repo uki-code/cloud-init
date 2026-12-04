@@ -811,6 +811,12 @@ class NetworkStateInterpreter:
             if "nameservers" in dev_cfg:
                 search = dev_cfg.get("nameservers").get("search")
                 dns = dev_cfg.get("nameservers").get("addresses")
+                if not search and not dns:
+                    # An empty block (nameservers: {}) is valid netplan and
+                    # means "no per-interface DNS"; don't treat it as an
+                    # invalid command, which would also skip DNS for every
+                    # interface after it.
+                    continue
                 name_cmd = {"type": "nameserver"}
                 if search:
                     name_cmd["search"] = search

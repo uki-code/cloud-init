@@ -295,6 +295,30 @@ class TestNetworkStateParseNameservers:
         for search in ["bar.local", "eggs.local", "foo.local", "spam.local"]:
             assert search not in config.dns_searchdomains
 
+    def test_v2_empty_nameservers_is_ignored(self, mocker, caplog):
+        """nameservers: {} means no per-interface DNS; it must not abort DNS
+        handling for the interfaces that follow it."""
+        mocker.patch("cloudinit.net.network_state.get_interfaces_by_mac")
+        mocker.patch("cloudinit.net.get_interfaces_by_mac")
+        config = self._parse_network_state_from_config(
+            """
+network:
+  version: 2
+  ethernets:
+    eth0:
+      addresses: [10.0.0.2/24]
+      nameservers: {}
+    eth1:
+      addresses: [10.0.1.2/24]
+      nameservers:
+        addresses: [10.0.1.53]
+"""
+        )
+        dns = {i["name"]: i.get("dns") for i in config.iter_interfaces()}
+        assert dns["eth0"] is None
+        assert dns["eth1"] == {"nameservers": ["10.0.1.53"], "search": []}
+        assert "Skipping invalid command" not in caplog.text
+
 
 class TestNetworkStateHelperFunctions(CiTestCase):
     def test_mask_to_net_prefix_ipv4(self):
