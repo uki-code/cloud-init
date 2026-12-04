@@ -148,6 +148,10 @@
               },
               "metric": {
                 "type": "integer"
+              },
+              "on-link": {
+                "type": "boolean",
+                "description": "Whether the gateway is reachable on the link even if it's outside the interface's subnet."
               }
             }
           }
