@@ -463,7 +463,11 @@ def is_BSD():
 
 @lru_cache()
 def is_FreeBSD():
-    return system_info()["variant"] == "freebsd"
+    # pfSense is a FreeBSD derivative (system_info()["variant"] == "pfsense"
+    # since --distro=pfsense was wired up) -- is_FreeBSD() means "are we on
+    # a FreeBSD kernel," which pfSense genuinely is. is_PFSense() below is
+    # for call sites that need to distinguish the two specifically.
+    return system_info()["variant"] in ("freebsd", "pfsense")
 
 
 @lru_cache()
@@ -479,6 +483,12 @@ def is_NetBSD():
 @lru_cache()
 def is_OpenBSD():
     return system_info()["variant"] == "openbsd"
+
+
+@lru_cache()
+def is_PFSense():
+    name, _, _ = system_info()["dist"]
+    return name == "pfsense"
 
 
 def get_cfg_option_bool(yobj, key, default=False):
@@ -578,8 +588,19 @@ def get_linux_distro():
         if distro_name == "rhel":
             distro_name = "redhat"
     elif is_BSD():
-        distro_name = platform.system().lower()
-        distro_version = platform.release()
+        bsd_distros = {
+            "pfsense": ("/etc/platform", "/etc/version"),
+        }
+        for _, (platform_file, version_file) in bsd_distros.items():
+            if os.path.exists(platform_file) and os.path.exists(version_file):
+                with open(platform_file, "r", encoding="utf-8") as f:
+                    distro_name = f.read().strip().lower()
+                with open(version_file, "r", encoding="utf-8") as f:
+                    distro_version = f.read().strip()
+                break
+        if not (distro_name and distro_version):
+            distro_name = platform.system().lower()
+            distro_version = platform.release()
     else:
         dist = ("", "", "")
         try:
@@ -647,6 +668,12 @@ def _get_variant(info):
             variant = "suse"
         else:
             variant = "linux"
+    elif system == "freebsd" and info["dist"][0].lower() == "pfsense":
+        # pfSense reports platform.system() == "FreeBSD" like any other
+        # FreeBSD derivative, so it must be distinguished via the finer-
+        # grained distro name (get_linux_distro()'s pfSense detection)
+        # before falling into the generic FreeBSD bucket below.
+        variant = "pfsense"
     elif system in (
         "windows",
         "darwin",
