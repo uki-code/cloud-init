@@ -247,7 +247,7 @@ supplying an updated configuration in cloud-config. ::
 
   system_info:
     network:
-      renderers: ['netplan', 'network-manager', 'eni', 'sysconfig', 'freebsd', 'netbsd', 'openbsd']
+      renderers: ['netplan', 'network-manager', 'eni', 'sysconfig', 'freebsd', 'pfsense', 'netbsd', 'openbsd']
       activators: ['eni', 'netplan', 'network-manager', 'networkd']
 
 Network configuration tools

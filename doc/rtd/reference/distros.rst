@@ -25,6 +25,7 @@ Unix family of operating systems. See the complete list below.
 * openEuler
 * OpenCloudOS
 * OpenMandriva
+* pfSense (see :ref:`pfsense`)
 * PhotonOS
 * Red Hat Enterprise Linux
 * Rocky
@@ -41,3 +42,8 @@ taking a look at another distro module in ``cloudinit/distros/``.
     While BSD variants are not typically referred to as "distributions",
     cloud-init has an abstraction to account for operating system differences, which
     should be contained in `cloudinit/distros/ <https://github.com/canonical/cloud-init/tree/main/cloudinit/distros>`_.
+
+.. toctree::
+   :hidden:
+
+   pfsense
