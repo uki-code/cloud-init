@@ -10,9 +10,7 @@ and then asks pfSense to apply it, instead of calling ``pw`` directly.
 """
 
 import base64
-import json
 import logging
-import os
 from datetime import datetime
 from typing import List, Optional
 
@@ -331,47 +329,6 @@ class Distro(cloudinit.distros.freebsd.Distro):
         )
 
     # -- network ----------------------------------------------------------
-
-    def apply_network_config(self, netconfig, bring_up=False) -> bool:
-        """Render network config, unless it's the same as last instance's.
-
-        A pfSense disk can boot as a new cloud-init instance with the same
-        network config it already has: on KubeVirt 1.8 and later, every new
-        VM object gets a new firmware UUID (the NoCloud instance-id), so a
-        lab's deploy is a new instance even though its network config is
-        the build's. Re-rendering would reassert cloud-init's fields over
-        the changes configuration management made at build time, so skip
-        it when nothing changed. A real change still renders.
-        """
-        if self._same_network_config_as_previous_instance(netconfig):
-            LOG.info(
-                "Network config is unchanged from the previous instance;"
-                " leaving pfSense's interface config as it is"
-            )
-            return False
-        return super().apply_network_config(netconfig, bring_up=bring_up)
-
-    def _same_network_config_as_previous_instance(self, netconfig) -> bool:
-        data_dir = self._paths.get_cpath("data")
-        try:
-            with open(os.path.join(data_dir, "previous-instance-id")) as f:
-                previous = f.read().strip()
-            with open(os.path.join(data_dir, "instance-id")) as f:
-                current = f.read().strip()
-        except OSError:
-            return False
-        if not previous or previous == current:
-            return False
-        path = os.path.join(
-            self._paths.cloud_dir, "instances", previous, "network-config.json"
-        )
-        try:
-            with open(path) as f:
-                previous_config = json.load(f)
-        except (OSError, ValueError):
-            return False
-        # Compare as JSON, the form cloud-init saved the previous one in.
-        return previous_config == json.loads(json.dumps(netconfig))
 
     def generate_fallback_config(self):
         """Never render a generated fallback network config on pfSense.
