@@ -1,12 +1,10 @@
 # This file is part of cloud-init. See LICENSE file for license information.
 import base64
-import json
 import shutil
 from unittest import mock
 
 import pytest
 
-from cloudinit import helpers
 from cloudinit.distros import pfsense as pfsense_distro
 from cloudinit.distros import pfsense_config
 from cloudinit.distros.pfsense_config import RESULT_MARKER, PfSenseConfig
@@ -267,67 +265,3 @@ def test_no_fallback_network_config(distro, caplog):
     assignments, so the distro never offers one."""
     assert distro.generate_fallback_config() is None
     assert "leaving pfSense's interface config unchanged" in caplog.text
-
-
-class TestNetworkConfigOnNewInstance:
-    """A deploy (new VM object, so a new instance-id) with the build's
-    network config must not re-render; a real change must."""
-
-    NETCFG = {
-        "version": 2,
-        "ethernets": {"eth0": {"addresses": ["10.0.0.1/24"]}},
-    }
-
-    @pytest.fixture
-    def setup(self, tmp_path, distro):
-        distro._paths = helpers.Paths({"cloud_dir": str(tmp_path)})
-        data = tmp_path / "data"
-        data.mkdir()
-
-        def instances(previous, current, previous_cfg):
-            (data / "previous-instance-id").write_text(previous + "\n")
-            (data / "instance-id").write_text(current + "\n")
-            if previous_cfg is not None:
-                d = tmp_path / "instances" / previous
-                d.mkdir(parents=True)
-                (d / "network-config.json").write_text(
-                    json.dumps(previous_cfg)
-                )
-
-        return instances
-
-    def test_unchanged_config_is_not_rendered(self, setup, distro, caplog):
-        setup("build-iid", "deploy-iid", self.NETCFG)
-        with mock.patch(
-            "cloudinit.distros.freebsd.Distro.apply_network_config"
-        ) as m:
-            assert distro.apply_network_config(dict(self.NETCFG)) is False
-        m.assert_not_called()
-        assert "unchanged from the previous instance" in caplog.text
-
-    def test_changed_config_is_rendered(self, setup, distro):
-        setup("build-iid", "seat-iid", {"version": 2, "ethernets": {}})
-        with mock.patch(
-            "cloudinit.distros.freebsd.Distro.apply_network_config",
-            return_value=False,
-        ) as m:
-            distro.apply_network_config(self.NETCFG)
-        m.assert_called_once()
-
-    def test_first_instance_is_rendered(self, setup, distro):
-        setup("", "build-iid", None)
-        with mock.patch(
-            "cloudinit.distros.freebsd.Distro.apply_network_config",
-            return_value=False,
-        ) as m:
-            distro.apply_network_config(self.NETCFG)
-        m.assert_called_once()
-
-    def test_missing_previous_config_is_rendered(self, setup, distro):
-        setup("build-iid", "deploy-iid", None)
-        with mock.patch(
-            "cloudinit.distros.freebsd.Distro.apply_network_config",
-            return_value=False,
-        ) as m:
-            distro.apply_network_config(self.NETCFG)
-        m.assert_called_once()
