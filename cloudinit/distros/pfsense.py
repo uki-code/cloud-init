@@ -328,6 +328,23 @@ class Distro(cloudinit.distros.freebsd.Distro):
             user,
         )
 
+    # -- network ----------------------------------------------------------
+
+    def generate_fallback_config(self):
+        """Never render a generated fallback network config on pfSense.
+
+        cloud-init falls back to "DHCP on the first NIC" when the datasource
+        provides no network config, for example if the NoCloud seed isn't
+        found on some boot. Rendering that into config.xml would drop every
+        other interface assignment. pfSense already has a working config of
+        its own, so leave it alone.
+        """
+        LOG.warning(
+            "No network config from the datasource; leaving pfSense's"
+            " interface config unchanged"
+        )
+        return None
+
     # -- hostname ---------------------------------------------------------
 
     def _write_hostname(self, hostname, filename):

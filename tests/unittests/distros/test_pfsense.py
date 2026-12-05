@@ -258,3 +258,10 @@ def test_accounts_apply_runs_local_reset_accounts():
     m_apply.assert_called_once_with(
         "local_reset_accounts();", includes=["auth.inc"]
     )
+
+
+def test_no_fallback_network_config(distro, caplog):
+    """A generated fallback (DHCP on one NIC) would wipe pfSense's interface
+    assignments, so the distro never offers one."""
+    assert distro.generate_fallback_config() is None
+    assert "leaving pfSense's interface config unchanged" in caplog.text
