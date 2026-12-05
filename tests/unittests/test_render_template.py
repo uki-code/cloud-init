@@ -150,6 +150,8 @@ class TestRenderCloudCfg:
             "set_passwords",
         ]
         assert system_cfg["cloud_config_modules"] == ["runcmd"]
+        # No default user: only users that user-data asks for.
+        assert system_cfg["users"] == []
         assert system_cfg["cloud_final_modules"] == [
             "write_files_deferred",
             "scripts_vendor",
