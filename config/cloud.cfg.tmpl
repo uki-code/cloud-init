@@ -36,12 +36,18 @@ syslog_fix_perms: root:root
 # A set of users which may be applied and/or used by various modules
 # when a 'default' entry is found it will reference the 'default_user'
 # from the distro configuration specified below
+{% if variant == "pfsense" %}
+# pfSense: create only the users that user-data asks for. A default user
+# would be added on every new instance whose user-data has no "users".
+users: []
+{% else %}
 users:
 {% if variant == "photon" %}
   - name: root
     lock_passwd: false
 {% else %}
   - default
+{% endif %}
 {% endif %}
 
 {% if variant == "photon" %}
