@@ -104,6 +104,16 @@ def _bad_chars_removed(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_]", "", name)
 
 
+def _is_default_name(descr: Optional[str], slug: str) -> bool:
+    """A description nobody chose: empty, cloud-init's ethN, or pfSense's
+    own default (WAN, LAN, OPTn)."""
+    if not descr:
+        return True
+    return (
+        bool(re.fullmatch(r"eth\d+", descr)) or descr.upper() == slug.upper()
+    )
+
+
 def _gateway_name(descr: str, index: int) -> str:
     """A name that passes pfSense's is_validaliasname(): fewer than 32
     characters from [A-Za-z0-9_]; the GW_ prefix keeps it from being all
@@ -199,8 +209,7 @@ class _Render:
                     i["name"],
                 )
 
-        # Resolve devices first, so stale assignments can be dropped
-        # before free slugs are chosen.
+        # Resolve every interface to its device first.
         for iface in physical + members:
             self._resolve_physical(iface)
         for bond in bonds:
@@ -210,18 +219,21 @@ class _Render:
         for bridge in bridges:
             self._reserve_bridge(bridge)
 
-        assign = [
+        wanted = [
             i
             for i in physical + bonds + vlans + bridges
             if i["name"] in self.device_of
         ]
-        self._drop_stale_assignments(
-            {self.device_of[i["name"]] for i in assign}
-        )
-        for iface in assign:
-            self._assign(iface)
+        # Slugs in use anywhere, before anything is removed: a removed
+        # interface's slug is never handed out again (see _next_slug).
+        self.used_slugs = self._referenced_slugs()
+        matches = self._match_existing(wanted)
+        self._remove_unmatched(set(matches.values()))
+        for iface in wanted:
+            self._assign(iface, matches.get(iface["name"]))
         for bridge in bridges:
             self._render_bridge_members(bridge)
+        self._remove_stale_devices(bonds, vlans, bridges)
 
         self._check_names()
         self._render_routes()
@@ -374,44 +386,184 @@ class _Render:
             self.cfg.set_child_text(el, "descr", name)
 
     # -- interface assignment ----------------------------------------------
+    #
+    # An interface is identified by its network-config name (pfSense descr):
+    # if lab.json says interface X is A, X keeps A's slug, so firewall, NAT
+    # and VPN config that refers to the slug stays attached. Only when no
+    # assignment has that name does the device decide, and only for an
+    # assignment that still has a default name (ethN, empty, LAN/OPTn), so
+    # naming an unnamed interface keeps its slug, while a different name at
+    # the same position is a different interface (removed, then added).
 
-    def _drop_stale_assignments(self, wanted_devices: Set[str]):
+    def _match_existing(self, wanted) -> Dict[str, str]:
+        """Map network-config names to the existing slugs they keep."""
+        interfaces = self.cfg.find("interfaces")
+        existing = list(interfaces) if interfaces is not None else []
+        claimed: Dict[str, str] = {}
+        taken: Set[str] = set()
+        for iface in wanted:  # pass 1: by name
+            for el in existing:
+                if (
+                    el.tag not in taken
+                    and el.findtext("descr") == iface["name"]
+                ):
+                    claimed[iface["name"]] = el.tag
+                    taken.add(el.tag)
+                    break
+        for iface in wanted:  # pass 2: by device, default-named slugs only
+            if iface["name"] in claimed:
+                continue
+            device = self.device_of[iface["name"]]
+            for el in existing:
+                if (
+                    el.tag not in taken
+                    and el.findtext("if") == device
+                    and _is_default_name(el.findtext("descr"), el.tag)
+                ):
+                    claimed[iface["name"]] = el.tag
+                    taken.add(el.tag)
+                    break
+        return claimed
+
+    def _referenced_slugs(self) -> Set[str]:
+        """Every lan/optN slug assigned or referenced anywhere in config.xml
+        (element names and values, including comma-separated lists)."""
+        used: Set[str] = set()
+        for el in self.cfg.root.iter():
+            if not isinstance(el.tag, str):
+                continue
+            for token in [el.tag] + re.split(r"[\s,]+", el.text or ""):
+                if token == "lan" or re.fullmatch(r"opt\d+", token):
+                    used.add(token)
+        return used
+
+    def _next_slug(self) -> str:
+        """LAST+1: lan if it was never used, else one past the highest optN
+        ever assigned or referenced. pfSense's own GUI fills gaps instead,
+        but then a new interface would inherit whatever still refers to a
+        removed interface's slug (outbound NAT, floating rules, VPNs...)."""
+        if "lan" not in self.used_slugs:
+            slug = "lan"
+        else:
+            numbers = [
+                int(s[3:]) for s in self.used_slugs if s.startswith("opt")
+            ]
+            slug = "opt%d" % (max(numbers, default=0) + 1)
+        self.used_slugs.add(slug)
+        return slug
+
+    def _remove_unmatched(self, kept: Set[str]):
         interfaces = self.cfg.find("interfaces")
         if interfaces is None:
             return
         for el in list(interfaces):
             device = el.findtext("if") or ""
-            if el.tag == "wan" or device in wanted_devices:
+            if el.tag == "wan" or el.tag in kept:
                 continue
             if _UNMANAGED_DEVICE.match(device):
                 continue
-            LOG.info(
-                "Dropping assignment %s (%s): device not in network config",
-                el.tag,
-                device or "(none)",
+            self._remove_interface(el)
+
+    def _remove_interface(self, el):
+        """Remove an interface the way pfSense's own Interfaces > Assignments
+        "Delete" does (interfaces_assign.php), plus what cloud-init owns."""
+        slug = el.tag
+        LOG.info(
+            "Removing interface %s (%s, %s): not in network config",
+            slug,
+            el.findtext("descr") or "",
+            el.findtext("if") or "",
+        )
+        blockers = self._removal_blockers(slug)
+        if blockers:
+            # pfSense refuses these deletes; they're not cloud-init's to undo.
+            # The assignment still goes (pfSense won't boot with an assigned
+            # interface whose device is missing), and its rules are kept.
+            self.error(
+                "Interface %s was removed, but it is still used by %s;"
+                " its firewall rules were kept",
+                slug,
+                ", ".join(blockers),
             )
-            self.cfg.remove(el)
+        else:
+            for kind in ("dhcpd", "dhcpdv6"):
+                parent = self.cfg.find(kind)
+                if parent is not None:
+                    self.cfg.remove_child(parent, slug)
+            for rule in self.cfg.findall("filter/rule"):
+                if rule.findtext("interface") == slug:
+                    self.cfg.remove(rule)
+            for rule in self.cfg.findall("nat/rule"):
+                if rule.findtext("interface") == slug:
+                    self.cfg.remove_child(rule, "interface")
+        # Gateways are cloud-init's: drop this interface's, and its routes.
+        removed = set()
+        for gw in self.cfg.findall("gateways/gateway_item"):
+            if gw.findtext("interface") == slug:
+                removed.add(gw.findtext("name"))
+                self.cfg.remove(gw)
+        for route in self.cfg.findall("staticroutes/route"):
+            if route.findtext("gateway") in removed:
+                self.cfg.remove(route)
+        self.cfg.remove(el)
 
-    def _free_slug(self) -> str:
-        interfaces = self.cfg.ensure("interfaces")
-        if interfaces.find("lan") is None:
-            return "lan"
-        n = 1
-        while interfaces.find("opt%d" % n) is not None:
-            n += 1
-        return "opt%d" % n
+    def _removal_blockers(self, slug: str) -> List[str]:
+        def has(path, field):
+            return any(
+                slug in re.split(r"[\s,]+", e.findtext(field) or "")
+                for e in self.cfg.findall(path)
+            )
 
-    def _assign(self, iface):
+        found = []
+        if has("ifgroups/ifgroupentry", "members"):
+            found.append("an interface group")
+        if has("gres/gre", "if"):
+            found.append("a GRE tunnel")
+        if has("gifs/gif", "if"):
+            found.append("a GIF tunnel")
+        if any(
+            q.findtext("interface") == slug
+            for q in self.cfg.findall("shaper/queue")
+        ):
+            found.append("a traffic shaper queue")
+        return found
+
+    def _remove_stale_devices(self, bonds, vlans, bridges):
+        """Drop VLAN, LAGG and bridge devices the network config no longer
+        has (they're cloud-init's)."""
+        interfaces = self.cfg.find("interfaces")
+        assigned = {
+            el.findtext("if")
+            for el in (interfaces if interfaces is not None else [])
+        }
+        keep = {self.device_of.get(i["name"]) for i in bonds + vlans + bridges}
+        for path, field in (
+            ("vlans/vlan", "vlanif"),
+            ("bridges/bridged", "bridgeif"),
+            ("laggs/lagg", "laggif"),
+        ):
+            for el in self.cfg.findall(path):
+                device = el.findtext(field)
+                if device not in keep and device not in assigned:
+                    LOG.info("Removing %s: not in network config", device)
+                    self.cfg.remove(el)
+
+    def _assign(self, iface, slug: Optional[str]):
         name = iface["name"]
         device = self.device_of[name]
         interfaces = self.cfg.ensure("interfaces")
-        el = None
-        for candidate in interfaces:
-            if candidate.findtext("if") == device:
-                el = candidate
-                break
+        el = interfaces.find(slug) if slug else None
         if el is None:
-            el = self.cfg.append(interfaces, self._free_slug(), {})
+            # wan keeps the pod NIC even on a disk's first render.
+            for candidate in interfaces:
+                if (
+                    candidate.tag == "wan"
+                    and candidate.findtext("if") == device
+                ):
+                    el = candidate
+                    break
+        if el is None:
+            el = self.cfg.append(interfaces, self._next_slug(), {})
         slug = el.tag
         self.slug_of[name] = slug
         LOG.info("Assigning %s (%s) as %s", name, device, slug)
@@ -424,6 +576,8 @@ class _Render:
         mtu = iface.get("mtu")
         if mtu:
             self.cfg.set_child_text(el, "mtu", str(mtu))
+        else:
+            self.cfg.remove_child(el, "mtu")
         self._render_addresses(el, iface)
 
     def _render_addresses(self, el, iface):
@@ -478,25 +632,35 @@ class _Render:
     # -- names (decision 3g) -----------------------------------------------
 
     def _check_names(self):
+        """Make our interface names valid pfSense descriptions.
+
+        Problems with the names themselves (characters, reserved words,
+        duplicates among them, shadowing a slug) get a safe fallback and an
+        error. A clash with something configured after cloud-init (aliases,
+        interface groups, VPN interfaces) only warns: renaming the interface
+        would break every rule that refers to it by name.
+        """
         interfaces = self.cfg.find("interfaces")
         if interfaces is None:
             return
+        ours = set(self.slug_of.values())
         entries = [(el, el.findtext("descr")) for el in interfaces]
-        ours = {slug for slug in self.slug_of.values()}
-        reserved = self._reserved([d for el, d in entries if d])
-        taken: Dict[str, str] = {}
+        reserved = self._reserved(
+            [d for el, d in entries if d and el.tag in ours]
+        )
         others = {
-            (el.findtext("name") or "").lower()
-            for el in self.cfg.findall("aliases/alias")
-        } | {
-            (el.findtext("ifname") or "").lower()
-            for el in self.cfg.findall("ifgroups/ifgroupentry")
+            (el.findtext("descr") or "").lower(): el.tag
+            for el in interfaces
+            if el.tag not in ours and el.findtext("descr")
         }
+        for el in self.cfg.findall("aliases/alias"):
+            others[(el.findtext("name") or "").lower()] = "alias"
+        for el in self.cfg.findall("ifgroups/ifgroupentry"):
+            others[(el.findtext("ifname") or "").lower()] = "interface group"
         slugs = {el.tag.lower() for el in interfaces}
+        taken: Dict[str, str] = {}
         for el, descr in entries:
             if not descr or el.tag not in ours:
-                if descr:
-                    taken[descr.lower()] = el.tag
                 continue
             problem = None
             if _bad_chars_removed(descr) != descr:
@@ -510,10 +674,8 @@ class _Render:
             elif descr.lower() in taken:
                 problem = (
                     "duplicates %s (pfSense names are case-insensitive)"
-                    % (taken[descr.lower()])
+                    % taken[descr.lower()]
                 )
-            elif descr.lower() in others:
-                problem = "clashes with an alias or interface group"
             elif descr.lower() in slugs and descr.lower() != el.tag:
                 problem = "shadows the interface slug %s" % descr.lower()
             if problem:
@@ -523,6 +685,7 @@ class _Render:
                     or fallback.isdigit()
                     or fallback.startswith("pkg_")
                     or fallback.lower() in taken
+                    or fallback.lower() in others
                     or fallback in reserved
                 ):
                     fallback = el.tag.upper()
@@ -535,6 +698,16 @@ class _Render:
                 )
                 self.cfg.set_child_text(el, "descr", fallback)
                 descr = fallback
+            elif descr.lower() in others:
+                LOG.warning(
+                    "Interface name %r on %s is also used by %s (%s); pfSense"
+                    " treats names case-insensitively, so references by name"
+                    " may be ambiguous",
+                    descr,
+                    el.tag,
+                    others[descr.lower()],
+                    descr,
+                )
             taken[descr.lower()] = el.tag
 
     def _reserved(self, names: List[str]) -> Set[str]:
@@ -587,38 +760,13 @@ class _Render:
                 return slug
         return None
 
-    def _ensure_gateway(self, slug: str, gateway) -> str:
-        proto = "inet" if gateway.version == 4 else "inet6"
-        items = self.cfg.findall("gateways/gateway_item")
-        for el in items:
-            if el.findtext("interface") == slug and el.findtext(
-                "gateway"
-            ) == str(gateway):
-                return el.findtext("name")
-        descr = self.cfg.get_text("interfaces/%s/descr" % slug) or slug.upper()
-        names = {el.findtext("name") for el in items}
-        index = 0
-        name = _gateway_name(descr, index)
-        while name in names:
-            index += 1
-            name = _gateway_name(descr, index)
-        data = {
-            "interface": slug,
-            "gateway": str(gateway),
-            "name": name,
-            "weight": "1",
-            "ipprotocol": proto,
-            "descr": "cloud-init",
-        }
-        network = self._iface_network(slug, gateway.version)
-        if network is None or gateway not in network:
-            # netplan on-link: the gateway is reachable on the link even
-            # though it's outside the interface subnet.
-            data["nonlocalgateway"] = ""
-        self.cfg.append("gateways", "gateway_item", data)
-        return name
-
     def _render_routes(self):
+        """Gateways, static routes and the default gateway are cloud-init's:
+        render exactly what the network config says, keeping each existing
+        gateway's name (and so every reference to it) when only its address
+        changes."""
+        wanted_gw: Dict[tuple, List] = {}  # (slug, family) -> [ip, ...]
+        routes = []  # (network, slug, ip)
         for iface_name, route in self._routes():
             gw = route.get("gateway")
             if not gw:
@@ -640,52 +788,197 @@ class _Render:
                     "No interface for gateway %s (route %s)", gw, network
                 )
                 continue
-            name = self._ensure_gateway(slug, gateway)
+            key = (slug, gateway.version)
+            if gateway not in wanted_gw.setdefault(key, []):
+                wanted_gw[key].append(gateway)
+            routes.append((network, slug, gateway))
+
+        names = self._reconcile_gateways(wanted_gw)
+
+        defaults: Dict[int, str] = {}
+        static: Dict[str, str] = {}
+        for network, slug, gateway in routes:
+            name = names[(slug, str(gateway))]
             if network.prefixlen == 0:
-                key = "defaultgw4" if network.version == 4 else "defaultgw6"
-                current = self.cfg.get_text("gateways/%s" % key)
-                if current and current != name:
+                if (
+                    network.version in defaults
+                    and defaults[network.version] != name
+                ):
                     self.error(
-                        "More than one default route for IPv%d; keeping %s",
+                        "More than one IPv%d default route; using %s",
                         network.version,
-                        current,
+                        defaults[network.version],
                     )
                     continue
-                self.cfg.set_text("gateways/%s" % key, name)
-                continue
-            for el in self.cfg.findall("staticroutes/route"):
-                if el.findtext("network") == str(network):
-                    self.cfg.set_child_text(el, "gateway", name)
-                    break
+                defaults[network.version] = name
             else:
-                self.cfg.append(
-                    "staticroutes",
-                    "route",
-                    {
-                        "network": str(network),
-                        "gateway": name,
-                        "descr": "cloud-init",
-                    },
+                static[str(network)] = name
+
+        for el in self.cfg.findall("staticroutes/route"):
+            network = el.findtext("network")
+            if network in static:
+                self.cfg.set_child_text(el, "gateway", static.pop(network))
+            else:
+                self.cfg.remove(el)
+        for network, name in static.items():
+            self.cfg.append(
+                "staticroutes",
+                "route",
+                {"network": network, "gateway": name, "descr": "cloud-init"},
+            )
+
+        for version, key in ((4, "defaultgw4"), (6, "defaultgw6")):
+            if version in defaults:
+                value = defaults[version]
+            elif self._uses_dhcp(version):
+                value = ""  # pfSense "automatic": a DHCP gateway may apply
+            else:
+                value = "-"  # no default route, as the network config says
+            self.cfg.set_text("gateways/%s" % key, value)
+
+    def _reconcile_gateways(self, wanted_gw) -> Dict[tuple, str]:
+        """Make gateway_item match wanted_gw; return {(slug, ip): name}."""
+        names: Dict[tuple, str] = {}
+        items = self.cfg.findall("gateways/gateway_item")
+        for (slug, version), ips in wanted_gw.items():
+            proto = "inet" if version == 4 else "inet6"
+            mine = [
+                el
+                for el in items
+                if el.findtext("interface") == slug
+                and (el.findtext("ipprotocol") or "inet") == proto
+            ]
+            spare = [
+                el
+                for el in mine
+                if el.findtext("gateway") not in map(str, ips)
+            ]
+            for ip in ips:
+                el = next(
+                    (e for e in mine if e.findtext("gateway") == str(ip)), None
                 )
+                if el is None and spare:
+                    el = spare.pop(
+                        0
+                    )  # same gateway, new address: keep its name
+                    self.cfg.set_child_text(el, "gateway", str(ip))
+                if el is None:
+                    el = self._new_gateway(slug, ip, proto)
+                self._set_nonlocal(el, slug, ip)
+                names[(slug, str(ip))] = el.findtext("name")
+            for el in spare:
+                self.cfg.remove(el)
+        # Gateways on interfaces that no longer have any route are stale.
+        for el in self.cfg.findall("gateways/gateway_item"):
+            key = (
+                el.findtext("interface"),
+                6 if el.findtext("ipprotocol") == "inet6" else 4,
+            )
+            if (
+                key not in wanted_gw
+                and el.findtext("interface") in self.slug_of.values()
+            ):
+                self.cfg.remove(el)
+        return names
+
+    def _new_gateway(self, slug, ip, proto):
+        descr = self.cfg.get_text("interfaces/%s/descr" % slug) or slug.upper()
+        taken = {
+            el.findtext("name")
+            for el in self.cfg.findall("gateways/gateway_item")
+        }
+        index = 0
+        name = _gateway_name(descr, index)
+        while name in taken:
+            index += 1
+            name = _gateway_name(descr, index)
+        return self.cfg.append(
+            "gateways",
+            "gateway_item",
+            {
+                "interface": slug,
+                "gateway": str(ip),
+                "name": name,
+                "weight": "1",
+                "ipprotocol": proto,
+                "descr": "cloud-init",
+            },
+        )
+
+    def _set_nonlocal(self, el, slug, ip):
+        network = self._iface_network(slug, ip.version)
+        if network is None or ip not in network:
+            # netplan on-link: reachable on the link though outside the subnet.
+            if el.find("nonlocalgateway") is None:
+                self.cfg.set_child_text(el, "nonlocalgateway", "")
+        else:
+            self.cfg.remove_child(el, "nonlocalgateway")
+
+    def _uses_dhcp(self, version: int) -> bool:
+        kinds = ("dhcp", "dhcp4") if version == 4 else ("dhcp6",)
+        return any(
+            subnet.get("type") in kinds
+            for iface in self.ifaces
+            for subnet in iface.get("subnets") or []
+        )
 
     def _render_dns(self):
-        servers = list(self.ns.dns_nameservers)
+        """system/dnsserver is cloud-init's: the nameservers of the
+        interface(s) that carry the default route (the firewall's upstream
+        side), or every interface's when there's no default route. Pooling
+        every interface's would send forwarded queries to segment-internal
+        servers, because Unbound spreads them across all upstreams."""
+        own = set()
+        for el in self.cfg.findall("interfaces/*"):
+            own.update(
+                filter(None, (el.findtext("ipaddr"), el.findtext("ipaddrv6")))
+            )
+
+        def nameservers(iface):
+            found = []
+            for subnet in iface.get("subnets") or []:
+                found.extend(subnet.get("dns_nameservers") or [])
+            return found
+
+        upstream_names = []
         for iface in self.ifaces:
             for subnet in iface.get("subnets") or []:
-                servers.extend(subnet.get("dns_nameservers") or [])
-        elements = self.cfg.findall("system/dnsserver")
-        existing = [el.text for el in elements if el.text]
-        # The factory config has one empty <dnsserver/>; fill those first.
-        empty = [el for el in elements if not el.text]
-        system = self.cfg.ensure("system")
+                if subnet.get("gateway") or any(
+                    str(r.get("prefix", r.get("netmask")))
+                    in ("0", "0.0.0.0", "::")
+                    for r in subnet.get("routes") or []
+                ):
+                    upstream_names.append(iface["name"])
+                    break
+        for route in self.ns.iter_routes():
+            if str(route.get("prefix", route.get("netmask"))) in (
+                "0",
+                "0.0.0.0",
+            ):
+                upstream_names.extend(self.slug_of)  # global default: all
+        servers = []
+        for iface in self.ifaces:
+            if iface["name"] in upstream_names:
+                servers.extend(nameservers(iface))
+        if not servers:
+            servers = list(self.ns.dns_nameservers)
+            for iface in self.ifaces:
+                servers.extend(nameservers(iface))
+        wanted = []
         for server in servers:
-            if server in existing:
-                continue
-            if empty:
-                self.cfg.set_element_text(empty.pop(0), server)
-            else:
+            if server not in wanted and server not in own:
+                wanted.append(server)
+
+        system = self.cfg.ensure("system")
+        current = [el.text or "" for el in system.findall("dnsserver")]
+        per_server = [
+            el for el in system if re.fullmatch(r"dns\d+(gw|host)", el.tag)
+        ]
+        if current != wanted or per_server:
+            for el in system.findall("dnsserver") + per_server:
+                self.cfg.remove(el)
+            for server in wanted:
                 self.cfg.append(system, "dnsserver", server)
-            existing.append(server)
         if self.ns.dns_searchdomains or any(
             subnet.get("dns_search")
             for iface in self.ifaces

@@ -81,6 +81,13 @@ def config(tmp_path, monkeypatch):
     monkeypatch.setattr(PfSenseConfig, "commit", fake_commit)
     with PfSenseConfig("setup") as cfg:
         cfg.set_text("interfaces/wan/if", "vtnet0")
+        # The base image has only wan: drop the factory lan and everything
+        # that refers to it (see test_factory_lan_is_retired for that case).
+        for el in list(cfg.root.iter()):
+            if el.tag == "lan" or (el.text or "").strip() == "lan":
+                target = el if el.tag == "lan" else el.getparent()
+                if target.getparent() is not None:
+                    target.getparent().remove(target)
     commits.clear()
     return str(path), commits
 
@@ -160,13 +167,23 @@ class TestChartShape:
         assert commits == ["cloud-init: network config"]
         assert open(path, "rb").read() == before
 
-    def test_existing_assignment_keeps_its_slug(self, config):
+    def test_existing_default_named_assignment_keeps_its_slug(self, config):
+        path, _ = config
+        with PfSenseConfig("setup", path=path) as cfg:
+            cfg.append("interfaces", "opt3", {"if": "vtnet2", "descr": "OPT3"})
+        render(CHART)
+        assert iface(path, "opt3")["descr"] == "eth1"
+        assert iface(path, "opt1") is None
+
+    def test_existing_custom_named_assignment_is_replaced(self, config):
+        """A different chosen name on the same device is another interface
+        (decision #12): the old one is removed and eth1 gets a new slug."""
         path, _ = config
         with PfSenseConfig("setup", path=path) as cfg:
             cfg.append("interfaces", "opt3", {"if": "vtnet2", "descr": "OLD"})
         render(CHART)
-        assert iface(path, "opt3")["descr"] == "eth1"
-        assert iface(path, "opt1") is None
+        assert iface(path, "opt3") is None
+        assert iface(path, "opt4")["descr"] == "eth1"
 
 
 class TestDevices:
@@ -334,3 +351,327 @@ def test_available():
         assert pfsense.available()
     with mock.patch(M + "util.is_PFSense", return_value=False):
         assert not pfsense.available()
+
+
+# --- re-render scenarios: the same disk rendered again with a changed config
+
+BASE = """
+version: 2
+ethernets:
+  eth0:
+    match: {macaddress: "02:00:00:00:10:01"}
+    set-name: DMZ
+    addresses: [172.16.10.1/24]
+    routes:
+      - {to: 0.0.0.0/0, via: 172.16.10.254}
+      - {to: 10.50.0.0/16, via: 172.16.10.254}
+    nameservers: {addresses: [172.16.10.53]}
+  eth1:
+    match: {macaddress: "02:00:00:00:10:02"}
+    set-name: eth1
+    addresses: [10.1.1.1/24]
+    nameservers: {addresses: [10.1.1.10]}
+  eth2:
+    match: {macaddress: "02:00:00:00:10:03"}
+    set-name: INSIDE
+    addresses: [10.2.2.1/24]
+  range:
+    match: {macaddress: "02:02:02:02:02:02"}
+    set-name: range
+    addresses: [10.0.2.2/24]
+"""
+
+
+def ansible_style_config(path):
+    """What Ansible adds at build: firewall rules, NAT, DHCP server."""
+    with PfSenseConfig("ansible", path=path) as cfg:
+        for slug in ("lan", "opt1", "opt2"):
+            cfg.append(
+                "filter", "rule", {"interface": slug, "descr": "allow " + slug}
+            )
+            cfg.append(
+                "dhcpd",
+                slug,
+                {"enable": "", "range": {"from": "x", "to": "y"}},
+            )
+        cfg.append(
+            "filter", "rule", {"interface": "lan,opt2", "descr": "floating"}
+        )
+        cfg.append(
+            "nat", "rule", {"interface": "opt2", "descr": "port forward"}
+        )
+        cfg.append(
+            "nat/outbound", "rule", {"interface": "opt2", "descr": "outbound"}
+        )
+
+
+def slugs(path):
+    return {
+        el.tag: (
+            el.findtext("descr"),
+            el.findtext("if"),
+            el.findtext("ipaddr"),
+        )
+        for el in read(path).find("interfaces")
+    }
+
+
+def rules(path):
+    return sorted(
+        (r.findtext("interface"), r.findtext("descr"))
+        for r in read(path).findall("filter/rule")
+    )
+
+
+class TestReRender:
+    def test_identical_config_changes_nothing(self, config):
+        path, commits = config
+        render(BASE)
+        ansible_style_config(path)
+        before = open(path, "rb").read()
+        commits.clear()
+        render(BASE)
+        assert commits == []
+        assert open(path, "rb").read() == before
+
+    def test_ip_change_keeps_slug_gateway_name_and_rules(self, config):
+        path, _ = config
+        render(BASE)
+        ansible_style_config(path)
+        render(
+            BASE.replace("172.16.10.1/24", "172.16.20.1/24").replace(
+                "172.16.10.254", "172.16.20.254"
+            )
+        )
+        assert slugs(path)["lan"] == ("DMZ", "vtnet1", "172.16.20.1")
+        gws = read(path).findall("gateways/gateway_item")
+        assert [(g.findtext("name"), g.findtext("gateway")) for g in gws] == [
+            ("GW_DMZ", "172.16.20.254")
+        ]
+        assert ("lan", "allow lan") in rules(path)
+
+    def test_interface_added_gets_next_slug(self, config):
+        path, _ = config
+        render(BASE)
+        ansible_style_config(path)
+        render(
+            BASE
+            + """  eth3:
+    match: {macaddress: "02:00:00:00:10:04"}
+    set-name: NEWNET
+    addresses: [10.3.3.1/24]
+"""
+        )
+        assert slugs(path)["opt3"] == ("NEWNET", "vtnet4", "10.3.3.1")
+        assert not [r for r in rules(path) if r[0] == "opt3"]
+
+    def test_interface_removed_is_cleaned_up_like_pfsense(self, config):
+        path, _ = config
+        render(BASE)
+        ansible_style_config(path)
+        render(
+            BASE.split("  eth2:")[0] + "  range:" + BASE.split("  range:")[1]
+        )
+        cfg = read(path)
+        assert "opt2" not in slugs(path)
+        # pfSense's own delete: single-interface rules and DHCP go,
+        # port forwards lose their interface...
+        assert ("opt2", "allow opt2") not in rules(path)
+        assert cfg.find("dhcpd/opt2") is None
+        pf = [
+            r
+            for r in cfg.findall("nat/rule")
+            if r.findtext("descr") == "port forward"
+        ]
+        assert pf[0].find("interface") is None
+        # ...while other references stay, inert, and never reattach.
+        assert ("lan,opt2", "floating") in rules(path)
+        assert (
+            cfg.findall("nat/outbound/rule")[0].findtext("interface") == "opt2"
+        )
+        # The other interfaces are untouched.
+        assert ("lan", "allow lan") in rules(path)
+        assert ("opt1", "allow opt1") in rules(path)
+
+    def test_removed_slug_is_never_reused(self, config):
+        path, _ = config
+        render(BASE)
+        ansible_style_config(path)
+        render(
+            BASE.split("  eth2:")[0] + "  range:" + BASE.split("  range:")[1]
+        )
+        render(
+            BASE.split("  eth2:")[0]
+            + """  eth3:
+    match: {macaddress: "02:00:00:00:10:04"}
+    set-name: LATER
+    addresses: [10.4.4.1/24]
+  range:"""
+            + BASE.split("  range:")[1]
+        )
+        assert slugs(path)["opt3"][0] == "LATER"
+        assert "opt2" not in slugs(path)
+
+    def test_named_interface_renamed_is_remove_plus_add(self, config):
+        path, _ = config
+        render(BASE)
+        ansible_style_config(path)
+        render(BASE.replace("set-name: INSIDE", "set-name: INSIDE2"))
+        assert "opt2" not in slugs(path)
+        assert slugs(path)["opt3"] == ("INSIDE2", "vtnet3", "10.2.2.1")
+        assert ("opt2", "allow opt2") not in rules(path)
+
+    def test_naming_an_unnamed_interface_keeps_its_slug(self, config):
+        path, _ = config
+        render(BASE)
+        ansible_style_config(path)
+        render(BASE.replace("set-name: eth1", "set-name: CORP"))
+        assert slugs(path)["opt1"] == ("CORP", "vtnet2", "10.1.1.1")
+        assert ("opt1", "allow opt1") in rules(path)
+
+    def test_named_reorder_follows_the_name(self, config):
+        path, _ = config
+        render(BASE)
+        swapped = (
+            BASE.replace('"02:00:00:00:10:01"', "MAC_A")
+            .replace('"02:00:00:00:10:03"', '"02:00:00:00:10:01"')
+            .replace("MAC_A", '"02:00:00:00:10:03"')
+        )
+        render(swapped)
+        assert slugs(path)["lan"] == ("DMZ", "vtnet3", "172.16.10.1")
+        assert slugs(path)["opt2"] == ("INSIDE", "vtnet1", "10.2.2.1")
+
+    def test_unnamed_reorder_swaps_properties(self, config):
+        path, _ = config
+        two = """
+version: 2
+ethernets:
+  eth0:
+    match: {macaddress: "02:00:00:00:10:01"}
+    set-name: eth0
+    addresses: [10.0.1.1/24]
+  eth1:
+    match: {macaddress: "02:00:00:00:10:02"}
+    set-name: eth1
+    addresses: [10.0.2.1/24]
+"""
+        render(two)
+        render(
+            two.replace("10.0.1.1", "TMP")
+            .replace("10.0.2.1", "10.0.1.1")
+            .replace("TMP", "10.0.2.1")
+        )
+        assert slugs(path)["lan"] == ("eth0", "vtnet1", "10.0.2.1")
+        assert slugs(path)["opt1"] == ("eth1", "vtnet2", "10.0.1.1")
+
+    def test_blocked_removal_keeps_rules_and_errors(self, config):
+        path, _ = config
+        render(BASE)
+        ansible_style_config(path)
+        with PfSenseConfig("group", path=path) as cfg:
+            cfg.append(
+                "ifgroups",
+                "ifgroupentry",
+                {"ifname": "SERVERS", "members": "opt1 opt2"},
+            )
+        with pytest.raises(
+            pfsense.PfSenseRenderError, match="interface group"
+        ):
+            render(
+                BASE.split("  eth2:")[0]
+                + "  range:"
+                + BASE.split("  range:")[1]
+            )
+        assert "opt2" not in slugs(path)
+        assert ("opt2", "allow opt2") in rules(path)
+
+    def test_name_clash_with_ansible_alias_warns_only(self, config, caplog):
+        path, _ = config
+        render(BASE)
+        with PfSenseConfig("alias", path=path) as cfg:
+            cfg.append("aliases", "alias", {"name": "dmz", "type": "host"})
+        render(BASE)
+        assert slugs(path)["lan"][0] == "DMZ"
+        assert "also used by alias" in caplog.text
+
+
+class TestDefaultGatewayAndDns:
+    def test_default_gateway_moves_and_old_routes_go(self, config):
+        path, _ = config
+        render(BASE)
+        moved = BASE.replace(
+            "    routes:\n"
+            "      - {to: 0.0.0.0/0, via: 172.16.10.254}\n"
+            "      - {to: 10.50.0.0/16, via: 172.16.10.254}\n",
+            "",
+        ).replace(
+            "    addresses: [10.1.1.1/24]\n",
+            "    addresses: [10.1.1.1/24]\n"
+            "    routes: [{to: 0.0.0.0/0, via: 10.1.1.254}]\n",
+        )
+        render(moved)
+        cfg = read(path)
+        assert [
+            g.findtext("name") for g in cfg.findall("gateways/gateway_item")
+        ] == ["GW_eth1"]
+        assert cfg.get_text("gateways/defaultgw4") == "GW_eth1"
+        assert cfg.findall("staticroutes/route") == []
+
+    def test_no_default_route_means_none_not_automatic(self, config):
+        path, _ = config
+        render(
+            BASE.replace("      - {to: 0.0.0.0/0, via: 172.16.10.254}\n", "")
+        )
+        assert read(path).get_text("gateways/defaultgw4") == "-"
+
+    def test_dhcp_leaves_default_automatic(self, config):
+        path, _ = config
+        render(
+            """
+version: 2
+ethernets:
+  eth0: {match: {macaddress: "02:00:00:00:10:01"}, set-name: UP, dhcp4: true}
+"""
+        )
+        assert read(path).get_text("gateways/defaultgw4") == ""
+
+    def test_dns_comes_from_the_default_route_interface(self, config):
+        path, _ = config
+        with PfSenseConfig("ansible dns", path=path) as cfg:
+            cfg.set_text("system/dns1gw", "SOMEGW")
+            cfg.append("system", "dnsserver", "192.0.2.99")
+        render(BASE)
+        cfg = read(path)
+        # DMZ carries the default route; eth1's internal server is not used.
+        assert [e.text for e in cfg.findall("system/dnsserver")] == [
+            "172.16.10.53"
+        ]
+        assert cfg.find("system/dns1gw") is None
+
+    def test_dns_falls_back_to_all_without_default_route(self, config):
+        path, _ = config
+        render(
+            BASE.replace("      - {to: 0.0.0.0/0, via: 172.16.10.254}\n", "")
+        )
+        assert [e.text for e in read(path).findall("system/dnsserver")] == [
+            "172.16.10.53",
+            "10.1.1.10",
+        ]
+
+
+def test_factory_lan_is_retired(tmp_path, monkeypatch):
+    """pfSense's factory config has lan on a NIC that doesn't exist here;
+    it is removed like any other interface, and lan isn't reused."""
+    path = tmp_path / "config.xml"
+    shutil.copy(FACTORY, path)
+    monkeypatch.setattr(pfsense_config, "CONFIG_PATH", str(path))
+    monkeypatch.setattr(
+        PfSenseConfig,
+        "commit",
+        lambda self: open(self.path, "wb").write(self.serialize()),
+    )
+    with PfSenseConfig("setup") as cfg:
+        cfg.set_text("interfaces/wan/if", "vtnet0")
+    render(CHART)
+    assert slugs(str(path))["opt1"][0] == "DMZ_NET_1"
+    assert "lan" not in slugs(str(path))
