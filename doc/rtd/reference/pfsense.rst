@@ -110,47 +110,114 @@ Network config
 ==============
 
 The ``pfsense`` renderer writes network config into :file:`config.xml` during
-the local stage:
+the local stage. cloud-init owns everything network-config describes:
+interface addresses, names, MTU and DHCP mode, gateways (including the default
+gateway), static routes, LAGGs, VLANs, bridges and the system DNS servers.
+Firewall, NAT and VPN configuration is never cloud-init's. Every time
+cloud-init applies network config (on a new instance), it renders it in full.
+Rendering the same config again changes nothing.
 
-* **No renames.** ``<if>`` is the OS device found by MAC address, and the
+**Interfaces.**
+
+* **No renames.** ``<if>`` is the OS device found by MAC address. The
   interface name from the network config (netplan ``set-name``) becomes the
   interface description, ``<descr>``, verbatim. pfSense's GUI shows
   descriptions in upper case, but :file:`config.xml` and tools such as
   pfsensible use the stored value.
-* **Slugs follow pfSense.** A device that is already assigned keeps its slug,
-  so the first NIC keeps ``wan`` and its default description. Other interfaces
-  take ``lan``, then the lowest free ``optN``, in network-config order.
-  Assignments of devices that aren't in the network config are dropped,
-  except ``wan`` and devices that pfSense services create later in boot.
+* **Identity is the name.** An interface keeps the slug (``lan``, ``optN``)
+  of the assignment that has its name, so firewall, NAT and VPN config that
+  refers to the slug stays attached when its addresses change or when named
+  interfaces are reordered (only ``<if>`` moves).
+
+  When no assignment has the name, cloud-init uses the device instead, but
+  only for an assignment that still has a default name (empty, ``ethN``,
+  ``LAN``, ``OPTn``). So naming a previously unnamed interface keeps its slug,
+  while a different name at the same position is treated as another
+  interface. Unnamed interfaces are named by position (``ethN``), so
+  reordering them swaps their properties between the slugs.
+* **New slugs are never reused.** A new interface gets ``lan`` if it was
+  never used, otherwise one past the highest ``optN`` that is assigned or
+  referenced anywhere in :file:`config.xml`. pfSense's GUI fills gaps, but
+  then a new interface would inherit what still refers to a removed one
+  (outbound NAT, floating rules, VPN bindings). The pod NIC keeps ``wan`` and
+  its default description.
+* **Removed interfaces** are deleted the way pfSense's own *Interfaces >
+  Assignments > Delete* does it:
+
+  - its DHCP server settings (IPv4 and IPv6) are removed;
+  - firewall rules on only that interface are removed;
+  - NAT port forwards lose their interface.
+
+  Its gateways, the static routes using them, and VLAN, LAGG and bridge
+  devices that are no longer configured are removed too. Other references
+  stay in place, but they're inert (pfSense skips rules for missing
+  interfaces), and the slug is never handed out again.
+
+  If the interface is still in an interface group, a GRE or GIF tunnel or a
+  traffic shaper queue (cases where pfSense's GUI refuses to delete it), its
+  rules are kept and an error is reported. The assignment is always removed,
+  because pfSense won't boot with an assigned interface whose device is
+  missing.
 * **Addresses:** one static IPv4 and one static IPv6 address per interface,
   or DHCP and DHCPv6.
 * **Bonds, VLANs and bridges** become pfSense LAGG (``active-backup``,
   ``802.3ad``, ``balance-rr`` and ``balance-xor``), VLAN and bridge devices,
   and are assigned like any other interface. LAGG members are not assigned.
-* **Routes** become gateways and static routes, and a default route becomes
-  ``defaultgw4`` or ``defaultgw6``. A gateway outside the interface subnet is
-  marked as a non-local gateway, like netplan ``on-link``.
-* **DNS servers** are added to ``system/dnsserver``. Search domains are
-  ignored: pfSense has a single domain, set from the hostname.
 
-Only fields cloud-init owns are written, so rendering the same config again
-changes nothing.
+**Gateways and routes.**
 
-When something can't be rendered as asked (unsupported config, or an
-interface name pfSense would reject), the renderer writes a safe fallback,
-commits everything it can, and then raises ``PfSenseRenderError``.
-``cloud-init status`` then reports an error, and pfSense still boots without
-stopping at the interface-assignment prompt. Name checks follow pfSense's GUI
-rules (only ``[A-Za-z0-9_]``, not only digits, no ``pkg_`` prefix, no
-reserved keywords, which pfSense's own ``get_pf_reserved()`` checks, and no
-case-insensitive duplicates). They also reject names that shadow another
-interface's slug.
+* **Gateways and static routes** match the network config exactly. A
+  gateway whose address changes keeps its name, so rules that route through
+  it by name still work.
+* **The default gateway** is the default route's gateway. Without a default
+  route it is ``none``, unless an interface uses DHCP, in which case pfSense
+  picks one automatically. pfSense's automatic mode would otherwise promote
+  any gateway, including one that only exists for a static route, to the
+  system default.
+* **Non-local gateways:** a gateway outside the interface subnet is marked
+  as non-local, like netplan ``on-link``.
+
+**DNS.** ``system/dnsserver`` is set to the nameservers of the interface(s)
+that carry the default route, the firewall's upstream side, or to every
+interface's when there is no default route. The DNS Resolver (Unbound)
+spreads forwarded queries across all of these, so pooling every interface's
+nameservers would also send queries to servers meant only for one internal
+segment. Per-server gateway and hostname settings are cleared. Search
+domains are ignored: pfSense has a single domain, set from the hostname. The
+resolver itself (forwarding, overrides) is left to configuration management.
+
+**Names.** Interface names must be valid pfSense descriptions:
+
+* only ``[A-Za-z0-9_]``;
+* not only digits;
+* no ``pkg_`` prefix;
+* no reserved keyword (checked by pfSense's own ``get_pf_reserved()``);
+* no case-insensitive duplicates;
+* no shadowing another slug.
+
+A name that breaks these rules gets a safe fallback and an error. A name
+that clashes with something configured later, such as an alias or interface
+group, only gets a warning, because renaming the interface would break the
+rules that refer to it.
+
+When something can't be rendered as asked, the renderer writes what it can,
+commits it, and then raises ``PfSenseRenderError``. ``cloud-init status``
+then reports an error, and pfSense still boots without stopping at the
+interface-assignment prompt. If the datasource provides no network config,
+cloud-init leaves pfSense's interfaces alone instead of rendering a generated
+fallback.
 
 When cloud-init runs
 ====================
 
-cloud-init configures a pfSense instance once, on its first boot, from the
-factory or base-image :file:`config.xml`. Later boots of the same instance
-don't re-render the network config, so changes made by people or by
-configuration management afterwards are kept. To change interfaces, build a
-new instance.
+cloud-init applies network config and per-instance modules only on a new
+instance, that is, a new instance-id. Restarts, and pauses and resumes of the
+same VM, don't re-run it.
+
+On KubeVirt 1.8 and later, every newly created VM object gets a new firmware
+UUID, which is the NoCloud instance-id unless it's pinned. So a lab's deploy
+(a new VM cloned from the build disk) is a new instance, and cloud-init
+renders the deploy's network config over the configured disk. With the
+ownership above, that is safe: it changes only what cloud-init owns, and
+only where the config changed. The ``pfsense`` variant creates no default
+user, so user-data without ``users`` adds no accounts.
