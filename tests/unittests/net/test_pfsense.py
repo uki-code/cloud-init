@@ -617,6 +617,35 @@ class TestDefaultGatewayAndDns:
         assert cfg.get_text("gateways/defaultgw4") == "GW_eth1"
         assert cfg.findall("staticroutes/route") == []
 
+    def test_vpn_assignment_and_routes_survive_re_render(self, config):
+        """Ansible's IPsec VTI: an ipsecN assignment and static routes through
+        its dynamic gateway are VPN config, not cloud-init's."""
+        path, commits = config
+        render(BASE)
+        with PfSenseConfig("ansible vti", path=path) as cfg:
+            cfg.append(
+                "interfaces",
+                "opt9",
+                {"if": "ipsec1", "descr": "S2S", "enable": ""},
+            )
+            cfg.append(
+                "staticroutes",
+                "route",
+                {"network": "10.99.0.0/16", "gateway": "S2S_VTIV4"},
+            )
+        before = open(path, "rb").read()
+        commits.clear()
+        render(BASE)
+        assert commits == []
+        assert open(path, "rb").read() == before
+        render(BASE.replace("10.50.0.0/16", "10.51.0.0/16"))
+        cfg = read(path)
+        assert cfg.get_text("interfaces/opt9/if") == "ipsec1"
+        assert sorted(
+            (r.findtext("network"), r.findtext("gateway"))
+            for r in cfg.findall("staticroutes/route")
+        ) == [("10.51.0.0/16", "GW_DMZ"), ("10.99.0.0/16", "S2S_VTIV4")]
+
     def test_no_default_route_means_none_not_automatic(self, config):
         path, _ = config
         render(
