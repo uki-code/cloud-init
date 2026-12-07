@@ -168,7 +168,9 @@ Rendering the same config again changes nothing.
 
 * **Gateways and static routes** match the network config exactly. A
   gateway whose address changes keeps its name, so rules that route through
-  it by name still work.
+  it by name still work. Static routes through gateways cloud-init doesn't
+  manage, such as an IPsec VTI's or OpenVPN's, are VPN configuration and are
+  left alone, as are VPN interfaces (``ipsecN``, ``ovpnN`` and similar).
 * **The default gateway** is the default route's gateway. Without a default
   route it is ``none``, unless an interface uses DHCP, in which case pfSense
   picks one automatically. pfSense's automatic mode would otherwise promote

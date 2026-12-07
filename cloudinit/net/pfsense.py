@@ -764,7 +764,8 @@ class _Render:
         """Gateways, static routes and the default gateway are cloud-init's:
         render exactly what the network config says, keeping each existing
         gateway's name (and so every reference to it) when only its address
-        changes."""
+        changes. Static routes through gateways cloud-init doesn't manage
+        (VPN gateways) are left alone."""
         wanted_gw: Dict[tuple, List] = {}  # (slug, family) -> [ip, ...]
         routes = []  # (network, slug, ip)
         for iface_name, route in self._routes():
@@ -793,7 +794,17 @@ class _Render:
                 wanted_gw[key].append(gateway)
             routes.append((network, slug, gateway))
 
+        # Routes are cloud-init's when their gateway is: a gateway_item on
+        # an interface cloud-init configures. Routes through other gateways
+        # (an IPsec VTI's or OpenVPN's dynamic gateway) are VPN config.
+        ours = set(self.slug_of.values())
+        managed_gw = {
+            el.findtext("name")
+            for el in self.cfg.findall("gateways/gateway_item")
+            if el.findtext("interface") in ours
+        }
         names = self._reconcile_gateways(wanted_gw)
+        managed_gw.update(names.values())
 
         defaults: Dict[int, str] = {}
         static: Dict[str, str] = {}
@@ -818,7 +829,7 @@ class _Render:
             network = el.findtext("network")
             if network in static:
                 self.cfg.set_child_text(el, "gateway", static.pop(network))
-            else:
+            elif el.findtext("gateway") in managed_gw:
                 self.cfg.remove(el)
         for network, name in static.items():
             self.cfg.append(
