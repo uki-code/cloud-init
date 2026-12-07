@@ -13,21 +13,28 @@ Mapping:
   by MAC address, and the network config's interface name (netplan
   ``set-name``) becomes ``<descr>``, verbatim. That name is what pfSense's
   GUI shows and what tools such as pfsensible match on.
-- Slugs follow pfSense: a device already assigned in config.xml keeps its
-  slug (the factory ``wan`` on the first NIC keeps ``wan`` and its default
-  description); other interfaces take ``lan`` and then the lowest free
-  ``optN``, in network-config order. Assignments of devices that aren't in
-  the network config are dropped (``wan`` is always kept).
+- An interface keeps the slug of the assignment that has its name (or, for
+  a default-named assignment, its device); new interfaces take ``lan`` if
+  it was never used, else one past the highest ``optN`` referenced anywhere.
+  The pod NIC keeps ``wan``. Underlay assignments that aren't in the network
+  config are removed the way pfSense's own Delete does it.
 - Bonds become LAGGs, VLANs become VLAN devices and bridges become bridges;
   each is then assigned like any other interface.
 - Routes become gateways plus static routes; a default route becomes the
-  default gateway. DNS servers are added to ``system/dnsserver``.
+  default gateway. ``system/dnsserver`` is set from the nameservers of the
+  default-route interface(s).
 
-Only fields cloud-init owns are written, so rendering the same config twice
-changes nothing. Problems (unsupported config, names pfSense would reject)
-don't stop the render: everything that can be written is committed, then
-:class:`PfSenseRenderError` is raised so ``cloud-init status`` reports an
-error and the build fails loudly instead of booting a half-configured box.
+cloud-init owns the underlay: lab NICs and the VLANs, LAGGs and bridges made
+of them, their gateways and the routes through those, the default gateway
+and the DNS servers. Overlays (VPN and tunnel devices, their gateways and
+routes, bridges with an overlay member, and a default gateway set to one of
+them or to a gateway group) belong to configuration management and are left
+alone. Only fields cloud-init owns are written, so rendering the same config
+twice changes nothing. Problems (unsupported config, names pfSense would
+reject) don't stop the render: everything that can be written is committed,
+then :class:`PfSenseRenderError` is raised so ``cloud-init status`` reports
+an error and the build fails loudly instead of booting a half-configured
+box.
 """
 
 import ipaddress
@@ -66,9 +73,12 @@ OWNED_ADDRESS_FIELDS = (
     "track6-prefix-id",
 )
 
-# Device names cloud-init never drops an assignment for: these are created
-# by pfSense services later in boot, not by network config.
-_UNMANAGED_DEVICE = re.compile(
+# cloud-init owns the underlay (lab NICs, and VLANs, LAGGs and bridges of
+# them); configuration management owns overlays: VPN and tunnel devices,
+# which pfSense services create later in boot. cloud-init never removes or
+# edits an overlay's assignment, gateways or routes, or a bridge that has an
+# overlay member. lo, enc and pfsync are system devices, never ours either.
+_OVERLAY_DEVICE = re.compile(
     r"^(ovpn|ipsec|gif|gre|wg|tun|tap|ppp|pppoe|l2tp|enc|lo|pfsync)"
 )
 
@@ -163,6 +173,10 @@ class _Render:
         self.device_of: Dict[str, str] = {}
         # name -> slug, for every interface we assign
         self.slug_of: Dict[str, str] = {}
+        # What this render removed: an overlay default gateway may depend on
+        # it (see _render_default_gateways).
+        self.removed_interfaces = False
+        self.removed_gateways: Set[str] = set()
 
     def error(self, msg, *args):
         text = msg % args if args else msg
@@ -349,6 +363,28 @@ class _Render:
             "bridges/bridged", "bridgeif", "bridge"
         )
 
+    # -- overlays (configuration management's, never cloud-init's) ---------
+
+    def _is_overlay_slug(self, slug: str) -> bool:
+        return bool(
+            _OVERLAY_DEVICE.match(
+                self.cfg.get_text("interfaces/%s/if" % slug) or ""
+            )
+        )
+
+    def _overlay_bridges(self) -> Set[str]:
+        """Bridge devices with an overlay member (an OpenVPN TAP bridged to
+        a LAN, for example): they're the overlay's, not cloud-init's."""
+        return {
+            el.findtext("bridgeif")
+            for el in self.cfg.findall("bridges/bridged")
+            if any(
+                self._is_overlay_slug(m)
+                for m in (el.findtext("members") or "").split(",")
+                if m
+            )
+        }
+
     def _render_bridge_members(self, bridge):
         name = bridge["name"]
         ports = bridge.get("bridge_ports") or []
@@ -382,6 +418,12 @@ class _Render:
                 },
             )
         else:
+            # Overlay members added to the bridge stay (they're not ours).
+            slugs += [
+                m
+                for m in (el.findtext("members") or "").split(",")
+                if m and m not in slugs and self._is_overlay_slug(m)
+            ]
             self.cfg.set_child_text(el, "members", ",".join(slugs))
             self.cfg.set_child_text(el, "descr", name)
 
@@ -456,11 +498,12 @@ class _Render:
         interfaces = self.cfg.find("interfaces")
         if interfaces is None:
             return
+        overlay_bridges = self._overlay_bridges()
         for el in list(interfaces):
             device = el.findtext("if") or ""
             if el.tag == "wan" or el.tag in kept:
                 continue
-            if _UNMANAGED_DEVICE.match(device):
+            if _OVERLAY_DEVICE.match(device) or device in overlay_bridges:
                 continue
             self._remove_interface(el)
 
@@ -497,11 +540,13 @@ class _Render:
                 if rule.findtext("interface") == slug:
                     self.cfg.remove_child(rule, "interface")
         # Gateways are cloud-init's: drop this interface's, and its routes.
+        self.removed_interfaces = True
         removed = set()
         for gw in self.cfg.findall("gateways/gateway_item"):
             if gw.findtext("interface") == slug:
                 removed.add(gw.findtext("name"))
                 self.cfg.remove(gw)
+        self.removed_gateways |= removed
         for route in self.cfg.findall("staticroutes/route"):
             if route.findtext("gateway") in removed:
                 self.cfg.remove(route)
@@ -537,6 +582,7 @@ class _Render:
             for el in (interfaces if interfaces is not None else [])
         }
         keep = {self.device_of.get(i["name"]) for i in bonds + vlans + bridges}
+        keep |= self._overlay_bridges()
         for path, field in (
             ("vlans/vlan", "vlanif"),
             ("bridges/bridged", "bridgeif"),
@@ -761,11 +807,12 @@ class _Render:
         return None
 
     def _render_routes(self):
-        """Gateways, static routes and the default gateway are cloud-init's:
+        """Underlay gateways and the routes through them are cloud-init's:
         render exactly what the network config says, keeping each existing
         gateway's name (and so every reference to it) when only its address
         changes. Static routes through gateways cloud-init doesn't manage
-        (VPN gateways) are left alone."""
+        (overlay gateways) are left alone, and so is a default gateway that
+        something else set (see _render_default_gateways)."""
         wanted_gw: Dict[tuple, List] = {}  # (slug, family) -> [ip, ...]
         routes = []  # (network, slug, ip)
         for iface_name, route in self._routes():
@@ -838,6 +885,16 @@ class _Render:
                 {"network": network, "gateway": name, "descr": "cloud-init"},
             )
 
+        self._render_default_gateways(defaults, managed_gw)
+
+    def _render_default_gateways(self, defaults, managed_gw):
+        """The default gateway is the network config's, unless something
+        else (an overlay gateway or a gateway group, set by configuration
+        management) holds it. That holds across re-renders, except one that
+        removed an interface or gateway: the overlay default may depend on
+        what was removed, and pfSense installs no default route at all for
+        a gateway that no longer exists, so the network config's default
+        is restored."""
         for version, key in ((4, "defaultgw4"), (6, "defaultgw6")):
             if version in defaults:
                 value = defaults[version]
@@ -845,6 +902,22 @@ class _Render:
                 value = ""  # pfSense "automatic": a DHCP gateway may apply
             else:
                 value = "-"  # no default route, as the network config says
+            current = self.cfg.get_text("gateways/%s" % key)
+            if current not in (None, "", "-") and current not in (
+                managed_gw | self.removed_gateways
+            ):
+                if not (self.removed_interfaces or self.removed_gateways):
+                    LOG.info(
+                        "Keeping default gateway %s: not cloud-init's",
+                        current,
+                    )
+                    continue
+                LOG.warning(
+                    "Default gateway %s isn't cloud-init's, but this render"
+                    " removed interfaces or gateways it may depend on;"
+                    " using the network config's default instead",
+                    current,
+                )
             self.cfg.set_text("gateways/%s" % key, value)
 
     def _reconcile_gateways(self, wanted_gw) -> Dict[tuple, str]:
@@ -878,6 +951,7 @@ class _Render:
                 self._set_nonlocal(el, slug, ip)
                 names[(slug, str(ip))] = el.findtext("name")
             for el in spare:
+                self.removed_gateways.add(el.findtext("name"))
                 self.cfg.remove(el)
         # Gateways on interfaces that no longer have any route are stale.
         for el in self.cfg.findall("gateways/gateway_item"):
@@ -889,6 +963,7 @@ class _Render:
                 key not in wanted_gw
                 and el.findtext("interface") in self.slug_of.values()
             ):
+                self.removed_gateways.add(el.findtext("name"))
                 self.cfg.remove(el)
         return names
 

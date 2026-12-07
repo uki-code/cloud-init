@@ -110,12 +110,31 @@ Network config
 ==============
 
 The ``pfsense`` renderer writes network config into :file:`config.xml` during
-the local stage. cloud-init owns everything network-config describes:
-interface addresses, names, MTU and DHCP mode, gateways (including the default
-gateway), static routes, LAGGs, VLANs, bridges and the system DNS servers.
-Firewall, NAT and VPN configuration is never cloud-init's. Every time
-cloud-init applies network config (on a new instance), it renders it in full.
-Rendering the same config again changes nothing.
+the local stage. Every time cloud-init applies network config (on a new
+instance), it renders it in full. Rendering the same config again changes
+nothing.
+
+**Ownership: underlay and overlay.**
+
+* **cloud-init owns the underlay**, everything network config describes:
+  interface addresses, names, MTU and DHCP mode; VLANs, LAGGs and bridges of
+  lab interfaces; their gateways and the static routes through them; the
+  default gateway; and the system DNS servers.
+* **Configuration management owns overlays** and everything else:
+  firewall, NAT, the DNS Resolver, and VPN and tunnel devices (IPsec,
+  OpenVPN, GRE, GIF, WireGuard and similar). cloud-init never removes or
+  edits an overlay's interface assignment, its gateways, the static routes
+  through them, or a bridge that has an overlay member (an OpenVPN TAP
+  bridged to a LAN, for example). Overlay members added to a bridge from the
+  network config are kept.
+* Configuration management shouldn't create underlay objects (VLANs, LAGGs,
+  bridges of lab interfaces, or gateways on lab interfaces): they're
+  reconciled to the network config and removed on the next render.
+* If the network config removes an interface that an overlay is bound to,
+  the overlay's configuration is left in place, inert: pfSense skips an IPsec
+  phase 1 or GRE/GIF tunnel whose interface is missing, runs OpenVPN without
+  a local address, and never stops at the interface-assignment prompt for
+  VPN or tunnel devices.
 
 **Interfaces.**
 
@@ -166,16 +185,23 @@ Rendering the same config again changes nothing.
 
 **Gateways and routes.**
 
-* **Gateways and static routes** match the network config exactly. A
-  gateway whose address changes keeps its name, so rules that route through
-  it by name still work. Static routes through gateways cloud-init doesn't
-  manage, such as an IPsec VTI's or OpenVPN's, are VPN configuration and are
-  left alone, as are VPN interfaces (``ipsecN``, ``ovpnN`` and similar).
+* **Gateways and static routes** on lab interfaces match the network config
+  exactly. A gateway whose address changes keeps its name, so rules that
+  route through it by name still work. Static routes through overlay
+  gateways (an IPsec VTI's, OpenVPN's, WireGuard's and similar) are left
+  alone.
 * **The default gateway** is the default route's gateway. Without a default
   route it is ``none``, unless an interface uses DHCP, in which case pfSense
   picks one automatically. pfSense's automatic mode would otherwise promote
   any gateway, including one that only exists for a static route, to the
   system default.
+
+  If configuration management set the default gateway to something
+  cloud-init doesn't manage (an overlay gateway or a gateway group), it's
+  kept. The exception is a render that removes an interface or gateway: the
+  kept default might depend on it, and pfSense installs no default route at
+  all for a gateway that no longer exists, so the network config's default is
+  restored and a warning is logged.
 * **Non-local gateways:** a gateway outside the interface subnet is marked
   as non-local, like netplan ``on-link``.
 
