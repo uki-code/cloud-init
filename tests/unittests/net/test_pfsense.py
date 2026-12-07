@@ -704,3 +704,278 @@ def test_factory_lan_is_retired(tmp_path, monkeypatch):
     render(CHART)
     assert slugs(str(path))["opt1"][0] == "DMZ_NET_1"
     assert "lan" not in slugs(str(path))
+
+
+# --- overlays: configuration management's, never cloud-init's
+
+# Slugs from rendering BASE: DMZ=lan, eth1=opt1, INSIDE=opt2, range=wan.
+NO_INSIDE = BASE.split("  eth2:")[0] + "  range:" + BASE.split("  range:")[1]
+
+
+def _gre(cfg):
+    cfg.append(
+        "interfaces", "opt9", {"if": "gre0", "descr": "GRE", "enable": ""}
+    )
+    cfg.append(
+        "gres",
+        "gre",
+        {"if": "opt1", "greif": "gre0", "remote-addr": "198.51.100.2"},
+    )
+    cfg.append(
+        "staticroutes",
+        "route",
+        {"network": "10.70.0.0/16", "gateway": "GRE_TUNNELV4"},
+    )
+
+
+def _gif(cfg):
+    cfg.append(
+        "interfaces", "opt9", {"if": "gif0", "descr": "SIXIN4", "enable": ""}
+    )
+    cfg.append(
+        "gifs",
+        "gif",
+        {"if": "opt1", "gifif": "gif0", "remote-addr": "198.51.100.3"},
+    )
+
+
+def _wireguard(cfg):
+    cfg.append(
+        "interfaces", "opt9", {"if": "tun_wg0", "descr": "WG", "enable": ""}
+    )
+    cfg.append(
+        "gateways",
+        "gateway_item",
+        {"interface": "opt9", "gateway": "10.9.9.2", "name": "WG_GW"},
+    )
+    cfg.append(
+        "staticroutes",
+        "route",
+        {"network": "10.80.0.0/16", "gateway": "WG_GW"},
+    )
+
+
+def _openvpn(cfg):
+    cfg.append(
+        "interfaces", "opt9", {"if": "ovpns1", "descr": "OVPN", "enable": ""}
+    )
+    cfg.append(
+        "staticroutes",
+        "route",
+        {"network": "10.90.0.0/16", "gateway": "OVPN_VPNV4"},
+    )
+
+
+def _vti(cfg):
+    cfg.append(
+        "interfaces", "opt9", {"if": "ipsec1", "descr": "S2S", "enable": ""}
+    )
+    cfg.append(
+        "staticroutes",
+        "route",
+        {"network": "10.99.0.0/16", "gateway": "S2S_VTIV4"},
+    )
+
+
+def _tap_bridge(cfg):
+    _openvpn(cfg)
+    cfg.append(
+        "bridges",
+        "bridged",
+        {"members": "opt1,opt9", "descr": "TAPBR", "bridgeif": "bridge0"},
+    )
+
+
+def _tap_bridge_assigned(cfg):
+    _tap_bridge(cfg)
+    cfg.append(
+        "interfaces",
+        "opt10",
+        {"if": "bridge0", "descr": "TAPBR", "enable": ""},
+    )
+
+
+def _policy_group_vip(cfg):
+    cfg.append(
+        "filter",
+        "rule",
+        {"interface": "opt1", "gateway": "S2S_VTIV4", "descr": "pbr"},
+    )
+    cfg.append(
+        "gateways",
+        "gateway_group",
+        {"name": "FAILOVER", "item": "GW_DMZ|1|address"},
+    )
+    cfg.append(
+        "virtualip",
+        "vip",
+        {"mode": "ipalias", "interface": "lan", "subnet": "172.16.10.5"},
+    )
+
+
+OVERLAYS = {
+    "gre": _gre,
+    "gif": _gif,
+    "wireguard": _wireguard,
+    "openvpn": _openvpn,
+    "vti": _vti,
+    "tap-bridge": _tap_bridge,
+    "tap-bridge-assigned": _tap_bridge_assigned,
+    "policy-group-vip": _policy_group_vip,
+}
+
+OVERLAY_PATHS = (
+    "interfaces/opt9",
+    "interfaces/opt10",
+    "gres",
+    "gifs",
+    "bridges",
+    "virtualip",
+    "gateways/gateway_group",
+)
+
+
+def overlay_state(path):
+    """Everything an overlay case adds, serialized for comparison."""
+    from lxml import etree
+
+    cfg = read(path)
+    out = {
+        p: [etree.tostring(e) for e in cfg.findall(p)] for p in OVERLAY_PATHS
+    }
+    out["wg_gw"] = [
+        etree.tostring(e)
+        for e in cfg.findall("gateways/gateway_item")
+        if e.findtext("interface") == "opt9"
+    ]
+    out["routes"] = sorted(
+        (r.findtext("network"), r.findtext("gateway"))
+        for r in cfg.findall("staticroutes/route")
+        if r.findtext("descr") != "cloud-init"
+    )
+    out["pbr"] = [
+        r.findtext("gateway")
+        for r in cfg.findall("filter/rule")
+        if r.findtext("descr") == "pbr"
+    ]
+    return out
+
+
+class TestOverlays:
+    @pytest.mark.parametrize("case", sorted(OVERLAYS))
+    def test_overlay_survives_re_render(self, config, case):
+        path, commits = config
+        render(BASE)
+        with PfSenseConfig("ansible " + case, path=path) as cfg:
+            OVERLAYS[case](cfg)
+        before = open(path, "rb").read()
+        state = overlay_state(path)
+        commits.clear()
+        render(BASE)
+        assert commits == []
+        assert open(path, "rb").read() == before
+        # An underlay address change leaves every overlay alone, too.
+        render(BASE.replace("10.1.1.1/24", "10.1.1.2/24"))
+        assert overlay_state(path) == state
+        assert iface(path, "opt1")["ipaddr"] == "10.1.1.2"
+
+    @pytest.mark.parametrize(
+        "default, setup",
+        [
+            ("S2S_VTIV4", _vti),
+            ("WG_GW", _wireguard),
+            ("FAILOVER", _policy_group_vip),
+        ],
+    )
+    def test_overlay_default_gateway_is_kept(self, config, default, setup):
+        path, commits = config
+        render(BASE)
+        with PfSenseConfig("ansible default", path=path) as cfg:
+            setup(cfg)
+            cfg.set_text("gateways/defaultgw4", default)
+        commits.clear()
+        render(BASE)
+        assert commits == []
+        assert read(path).get_text("gateways/defaultgw4") == default
+
+    @pytest.mark.parametrize("current", ["-", "", "GW_DMZ"])
+    def test_default_gateway_not_set_elsewhere_follows_config(
+        self, config, current
+    ):
+        path, _ = config
+        render(BASE)
+        with PfSenseConfig("reset", path=path) as cfg:
+            cfg.set_text("gateways/defaultgw4", current)
+        render(BASE)
+        assert read(path).get_text("gateways/defaultgw4") == "GW_DMZ"
+
+    def test_overlay_default_falls_back_when_an_interface_is_removed(
+        self, config, caplog
+    ):
+        path, _ = config
+        render(BASE)
+        with PfSenseConfig("ansible default", path=path) as cfg:
+            _policy_group_vip(cfg)
+            cfg.set_text("gateways/defaultgw4", "FAILOVER")
+        render(NO_INSIDE)
+        assert read(path).get_text("gateways/defaultgw4") == "GW_DMZ"
+        assert "may depend on" in caplog.text
+
+    def test_lab_bridge_keeps_an_overlay_member(self, config):
+        path, _ = config
+        bridged = (
+            BASE
+            + "bridges:\n"
+            + "  BR_X: {interfaces: [INSIDE], addresses: [192.168.40.1/24]}\n"
+        )
+        render(bridged)
+        with PfSenseConfig("ansible tap", path=path) as cfg:
+            _openvpn(cfg)
+            br = cfg.find("bridges/bridged")
+            cfg.set_child_text(br, "members", br.findtext("members") + ",opt9")
+        render(bridged)
+        assert read(path).get_text("bridges/bridged/members") == "opt2,opt9"
+
+    def test_configuration_management_vlan_is_removed(self, config):
+        """VLANs are underlay: only the network config's are kept."""
+        path, _ = config
+        render(BASE)
+        with PfSenseConfig("ansible vlan", path=path) as cfg:
+            cfg.append(
+                "vlans",
+                "vlan",
+                {"if": "vtnet2", "tag": "30", "vlanif": "vtnet2.30"},
+            )
+            cfg.append(
+                "interfaces",
+                "opt9",
+                {"if": "vtnet2.30", "descr": "V30", "enable": ""},
+            )
+        render(BASE)
+        cfg = read(path)
+        assert cfg.find("interfaces/opt9") is None
+        assert cfg.findall("vlans/vlan") == []
+
+    def test_vpn_left_inert_when_its_underlay_is_removed(self, config):
+        """No cascade: pfSense skips an IPsec phase 1 or OpenVPN instance on
+        a missing interface, and never prompts for overlay assignments."""
+        path, _ = config
+        render(BASE)
+        with PfSenseConfig("ansible vpn", path=path) as cfg:
+            _vti(cfg)
+            cfg.append("ipsec", "phase1", {"ikeid": "1", "interface": "opt2"})
+            cfg.append(
+                "openvpn",
+                "openvpn-server",
+                {"vpnid": "1", "interface": "opt2"},
+            )
+        render(NO_INSIDE)
+        cfg = read(path)
+        assert "opt2" not in slugs(path)
+        assert cfg.get_text("ipsec/phase1/interface") == "opt2"
+        assert cfg.get_text("openvpn/openvpn-server/interface") == "opt2"
+        assert cfg.get_text("interfaces/opt9/if") == "ipsec1"
+        assert ("10.99.0.0/16", "S2S_VTIV4") in [
+            (r.findtext("network"), r.findtext("gateway"))
+            for r in cfg.findall("staticroutes/route")
+        ]
