@@ -167,7 +167,7 @@ class Distro(cloudinit.distros.freebsd.Distro):
                     " SHA-512 hashes",
                     name,
                 )
-            if field:
+            if hashed and field:
                 self._set_hash(cfg, user, field, hashed)
             else:
                 self._set_hash(cfg, user, "bcrypt-hash", LOCKED_PREFIX)
@@ -264,7 +264,7 @@ class Distro(cloudinit.distros.freebsd.Distro):
 
     def set_passwd(self, user, passwd, hashed=False):
         if hashed:
-            field = _hash_field(passwd)
+            field = _hash_field(passwd) or ""
             if not field:
                 LOG.warning(
                     "Not setting password for %s: pfSense accepts only bcrypt"

@@ -45,6 +45,7 @@ from typing import Dict, List, Optional, Set
 
 from cloudinit import net, util
 from cloudinit.distros.pfsense_config import (
+    HAS_LXML,
     RESULT_MARKER,
     PfSenseConfig,
     php_result,
@@ -106,7 +107,7 @@ class PfSenseRenderError(Exception):
 
 
 def available(target=None) -> bool:
-    return util.is_PFSense()
+    return HAS_LXML and util.is_PFSense()
 
 
 def _bad_chars_removed(name: str) -> str:
@@ -610,7 +611,7 @@ class _Render:
                     break
         if el is None:
             el = self.cfg.append(interfaces, self._next_slug(), {})
-        slug = el.tag
+        slug = str(el.tag)
         self.slug_of[name] = slug
         LOG.info("Assigning %s (%s) as %s", name, device, slug)
 
@@ -873,16 +874,16 @@ class _Render:
                 static[str(network)] = name
 
         for el in self.cfg.findall("staticroutes/route"):
-            network = el.findtext("network")
-            if network in static:
-                self.cfg.set_child_text(el, "gateway", static.pop(network))
+            dest = el.findtext("network")
+            if dest in static:
+                self.cfg.set_child_text(el, "gateway", static.pop(dest))
             elif el.findtext("gateway") in managed_gw:
                 self.cfg.remove(el)
-        for network, name in static.items():
+        for dest, name in static.items():
             self.cfg.append(
                 "staticroutes",
                 "route",
-                {"network": network, "gateway": name, "descr": "cloud-init"},
+                {"network": dest, "gateway": name, "descr": "cloud-init"},
             )
 
         self._render_default_gateways(defaults, managed_gw)
@@ -1014,14 +1015,14 @@ class _Render:
         side), or every interface's when there's no default route. Pooling
         every interface's would send forwarded queries to segment-internal
         servers, because Unbound spreads them across all upstreams."""
-        own = set()
+        own: Set[str] = set()
         for el in self.cfg.findall("interfaces/*"):
             own.update(
                 filter(None, (el.findtext("ipaddr"), el.findtext("ipaddrv6")))
             )
 
         def nameservers(iface):
-            found = []
+            found: List[str] = []
             for subnet in iface.get("subnets") or []:
                 found.extend(subnet.get("dns_nameservers") or [])
             return found
