@@ -1,339 +1,368 @@
-# Copyright (C) 2025 Alex Luehm
-#
-# Author: Alex Luehm <alex@luehm.com>
-#
 # This file is part of cloud-init. See LICENSE file for license information.
+"""pfSense distro.
 
-import bcrypt
+pfSense is FreeBSD underneath, but it owns its accounts and hostname: they
+live in /cf/conf/config.xml, and pfSense regenerates the OS-level accounts,
+home directories and authorized_keys from that file on every boot
+(``local_reset_accounts()``). So this distro edits config.xml (through
+:class:`PfSenseConfig`, which commits via pfSense's own ``write_config()``)
+and then asks pfSense to apply it, instead of calling ``pw`` directly.
+"""
+
+import base64
 import logging
 from datetime import datetime
+from typing import List, Optional
 
 import cloudinit.distros.freebsd
-from cloudinit import subp
-import cloudinit.distros.pfsense_utils as pf_utils
+from cloudinit.distros.pfsense_config import (
+    RESULT_MARKER,
+    PfSenseConfig,
+    PfSenseConfigError,
+    php_apply,
+    php_result,
+    run_php,
+)
 
 LOG = logging.getLogger(__name__)
 
+# Password hash elements pfSense recognizes on a <user>, newest first.
+HASH_FIELDS = ("bcrypt-hash", "sha512-hash", "md5-hash", "password")
+
+# Prefix that makes a stored hash unusable for password login while keeping
+# the account itself (and SSH key login) working. pfSense's own <disabled/>
+# would lock the whole account, which is not what lock_passwd means.
+LOCKED_PREFIX = "!"
+
+# Hash a password with pfSense's own function, so the result follows the
+# configured algorithm (system/webgui/pwhash: bcrypt by default, or sha512).
+# The password arrives on stdin, never on the command line.
+_HASH_PHP = (
+    """<?php
+require_once("/etc/inc/config.inc");
+require_once("/etc/inc/auth.inc");
+$password = stream_get_contents(STDIN);
+$user = array();
+local_user_set_password($user, $password);
+unset($user["password"]);
+echo "%s" . json_encode($user) . "\\n";
+"""
+    % RESULT_MARKER
+)
+
+
+def _apply_accounts() -> None:
+    """Have pfSense rebuild OS users and groups from config.xml."""
+    php_apply("local_reset_accounts();", includes=["auth.inc"])
+
+
+def _hash_field(hashed: str) -> Optional[str]:
+    """Which <user> element a pre-hashed password belongs in."""
+    if hashed.startswith(("$2y$", "$2b$", "$2a$")):
+        return "bcrypt-hash"
+    if hashed.startswith("$6$"):
+        return "sha512-hash"
+    return None
+
+
+def _as_list(value) -> List[str]:
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [v.strip() for v in value.split(",") if v.strip()]
+    return [str(v).strip() for v in value]
+
+
 class Distro(cloudinit.distros.freebsd.Distro):
-    """
-    Distro subclass for pfSense
-    """
+    """pfSense: FreeBSD with accounts and hostname kept in config.xml."""
 
-    user_node = "/pfsense/system/user"
-    group_node = "/pfsense/system/group"
-    next_uid_node = "/pfsense/system/nextuid"
-    next_gid_node = "/pfsense/system/nextgid"
-    hostname_node = "/pfsense/system/hostname"
-    domain_node = "/pfsense/system/domain"
+    # pfSense creates user homes under /home, not /usr/home.
+    home_dir = "/home"
 
-    def __init__(self, name, cfg, paths):
-        super().__init__(name, cfg, paths)
-        self.renderer_configs = {
-            "pfsense": {
-                "postcmds": "True"
+    # -- helpers ----------------------------------------------------------
+
+    @staticmethod
+    def _find(cfg: PfSenseConfig, kind: str, name: str):
+        for el in cfg.findall("system/%s" % kind):
+            if el.findtext("name") == name:
+                return el
+        return None
+
+    @staticmethod
+    def _allocate_id(cfg: PfSenseConfig, counter: str) -> str:
+        """Take the next uid/gid from system/nextuid or system/nextgid."""
+        current = cfg.get_text("system/%s" % counter)
+        if not current:
+            raise PfSenseConfigError("config.xml has no system/%s" % counter)
+        cfg.set_text("system/%s" % counter, str(int(current) + 1))
+        return current
+
+    @staticmethod
+    def _set_hash(cfg: PfSenseConfig, user, field: str, value: str) -> None:
+        for f in HASH_FIELDS:
+            if f != field:
+                cfg.remove_child(user, f)
+        cfg.set_child_text(user, field, value)
+
+    @staticmethod
+    def _current_hash(user):
+        for f in HASH_FIELDS:
+            el = user.find(f)
+            if el is not None and el.text:
+                return f, el.text
+        return None, None
+
+    # -- users and groups -------------------------------------------------
+
+    def add_user(self, name, **kwargs) -> bool:
+        """Add ``name`` to config.xml. Returns False if it already exists.
+
+        Handles ``gecos``, ``groups``, ``uid``, ``expiredate`` and ``passwd``
+        (a pre-hashed password). ``create_user`` handles the rest.
+        """
+        if not name:
+            LOG.warning("Unable to create a pfSense user with no name")
+            return False
+
+        groups = _as_list(kwargs.get("groups"))
+        if groups and kwargs.get("create_groups", True):
+            # Like upstream, create missing groups first (each in its own
+            # commit, so the user session below sees them).
+            existing = {
+                el.findtext("name")
+                for el in PfSenseConfig("read").findall("system/group")
             }
-        }
+            for group_name in groups:
+                if group_name not in existing:
+                    LOG.info("Creating missing group %s", group_name)
+                    self.create_group(group_name)
+
+        with PfSenseConfig("cloud-init: add user %s" % name) as cfg:
+            if self._find(cfg, "user", name) is not None:
+                LOG.info("User %s already exists, skipping.", name)
+                return False
+
+            if kwargs.get("uid") is not None:
+                uid = str(kwargs["uid"])
+            else:
+                uid = self._allocate_id(cfg, "nextuid")
+
+            data = {"name": name, "descr": kwargs.get("gecos") or ""}
+            data["scope"] = "user"
+            data["uid"] = uid
+            if kwargs.get("expiredate"):
+                # pfSense stores expiry as m/d/Y.
+                data["expires"] = datetime.strptime(
+                    str(kwargs["expiredate"]), "%Y-%m-%d"
+                ).strftime("%m/%d/%Y")
+            user = cfg.append("system", "user", data)
+
+            # pfSense skips any user without a password hash when it
+            # creates OS accounts, so start with an unusable one.
+            hashed = kwargs.get("passwd")
+            field = _hash_field(hashed) if hashed else None
+            if hashed and not field:
+                LOG.warning(
+                    "Ignoring passwd for %s: pfSense accepts only bcrypt or"
+                    " SHA-512 hashes",
+                    name,
+                )
+            if field:
+                self._set_hash(cfg, user, field, hashed)
+            else:
+                self._set_hash(cfg, user, "bcrypt-hash", LOCKED_PREFIX)
+
+            for group_name in groups:
+                group = self._find(cfg, "group", group_name)
+                if group is None:
+                    LOG.warning(
+                        "Unable to add user %s to group %s: the group does"
+                        " not exist in pfSense",
+                        name,
+                        group_name,
+                    )
+                    continue
+                if uid not in [m.text for m in group.findall("member")]:
+                    cfg.append(group, "member", uid)
+
+            for key in ("primary_group", "homedir", "shell", "inactive"):
+                if kwargs.get(key):
+                    LOG.warning(
+                        "Ignoring %s for %s: pfSense manages it", key, name
+                    )
+
+        _apply_accounts()
+        return True
+
+    def create_user(self, name, **kwargs):
+        """Create ``name``, keeping SSH keys in config.xml.
+
+        pfSense rewrites ``~/.ssh/authorized_keys`` from the user's
+        <authorizedkeys> on every account sync, and deletes the file when that
+        element is empty, so keys written straight to disk wouldn't survive.
+        """
+        keys = kwargs.pop("ssh_authorized_keys", None)
+        if kwargs.pop("ssh_redirect_user", None):
+            LOG.warning("ssh_redirect_user is not supported on pfSense")
+        result = super().create_user(name, **kwargs)
+        if keys:
+            if isinstance(keys, str):
+                keys = [keys]
+            elif isinstance(keys, dict):
+                keys = list(keys.values())
+            self._set_authorized_keys(name, [str(k).strip() for k in keys])
+        return result
+
+    def _set_authorized_keys(self, name: str, keys: List[str]) -> None:
+        encoded = base64.b64encode(
+            ("\n".join(k for k in keys if k) + "\n").encode()
+        ).decode()
+        with PfSenseConfig("cloud-init: set SSH keys for %s" % name) as cfg:
+            user = self._find(cfg, "user", name)
+            if user is None:
+                LOG.warning("Unable to set SSH keys: no user %s", name)
+                return
+            cfg.set_child_text(user, "authorizedkeys", encoded)
+        _apply_accounts()
 
     def create_group(self, name, members=None):
-        """
-        Create a new group
-        Groups are stored within the pfsense/system element as a new group entry
-        """
+        if not name:
+            LOG.warning("Unable to create a pfSense group with no name")
+            return
+        with PfSenseConfig("cloud-init: add group %s" % name) as cfg:
+            group = self._find(cfg, "group", name)
+            if group is None:
+                group = cfg.append(
+                    "system",
+                    "group",
+                    {
+                        "name": name,
+                        "description": name,
+                        "scope": "local",
+                        "gid": self._allocate_id(cfg, "nextgid"),
+                    },
+                )
+            else:
+                LOG.info("Group %s already exists, adding members only.", name)
+            existing = [m.text for m in group.findall("member")]
+            for member in _as_list(members):
+                user = self._find(cfg, "user", member)
+                if user is None:
+                    LOG.warning(
+                        "Unable to add %s to group %s: no such user",
+                        member,
+                        name,
+                    )
+                    continue
+                uid = user.findtext("uid")
+                if uid not in existing:
+                    cfg.append(group, "member", uid)
+                    existing.append(uid)
+        _apply_accounts()
 
-        # Check if name is empty
-        if name in [None, ""]:
-            LOG.info("Unable to create group, name cannot be empty")
-            return False
-
-        # Check if group already exists
-        groups = pf_utils.get_config_elements(Distro.group_node)
-        if [g for g in groups if g["name"] == name]:
-            LOG.info("Group %s already exists, skipping.", name)
-            return False
-
-        # Get next available gid
-        # - Take the first element, there should only be one
-        gid = pf_utils.get_config_values(Distro.next_gid_node)[0]
-
-        # Create new group
-        group = {}
-        group["name"] = name
-        group["description"] = name
-        group["gid"] = gid
-        group["scope"] = "system"
-
-        # Increment next gid tracker
-        pf_utils.set_config_value(Distro.next_gid_node, str(int(gid) + 1))
-
-        # Restructure provided members as a list
-        if not members:
-            members = []
-        elif not isinstance(members, list):
-            members = [members]
-
-        # Add group members which currently exist on system
-        group["member"] = []
-        existing_users = pf_utils.get_config_elements(Distro.user_node)
-        existing_names = [u["name"] for u in existing_users]
-        for member in members:
-            if member not in existing_names:
-                LOG.warning("Unable to add group member '%s' to group '%s'; user does not exist.", member, name)
-                continue
-
-            group["member"].append(existing_users[existing_names.index(member)]["uid"])
-
-        # Add group to system element
-        pf_utils.append_config_element(Distro.group_node, group)
-
-        # Write users and groups from config to system
-        pf_utils.sync_users_groups()
-
-    def _add_user_to_group(self, user_id, group_name):
-        """
-        Add a user to a group
-        """
-
-        # Check if group exists
-        groups = pf_utils.get_config_elements(Distro.group_node)
-        group = None
-        for g in groups:
-            if g["name"] == group_name:
-                group = g
-                break
-
-        # If group does not exist, return
-        if group is None:
-            return False
-
-        # Restructure group members as a list
-        if not "member" in group:
-            group["member"] = []
-
-        if not isinstance(group["member"], list):
-            group["member"] = [group["member"]]
-
-        # If user is already in group, return
-        if user_id in group["member"]:
-            LOG.info("User %s already in group %s", user_id, group_name)
-            return True
-
-        # Add user to group
-        group["member"].append(user_id)
-        pf_utils.replace_config_element(Distro.group_node, "name", group_name, group)
-
-        # Write users and groups from config to system
-        pf_utils.sync_users_groups()
-        return True
-
-    def _add_ssh_key(self, user, key):
-        # Write users and groups from config to system
-        pf_utils.sync_users_groups()
-        raise NotImplementedError()
-
-    def _write_hostname(self, hostname, filename=None):
-
-        # if hostname is a fqdn, split it
-        if "." in hostname:
-            hostname, fqdn = hostname.split(".", 1)
-            # Set domain  `
-            pf_utils.set_config_value(Distro.domain_node, fqdn)
-
-        # Set hostname
-        pf_utils.set_config_value(Distro.hostname_node, hostname)
-
-    def _apply_hostname(self, hostname):
-        pf_utils.sync_hostname()
-
-    def _read_hostname(self, filename, default=None):
-        # FQDN is split accross hostname and domain elements
-        # in the config.xml
-        # Only return hostname for comparision
-
-        return pf_utils.get_config_values(Distro.hostname_node)[0]
-
-    def update_etc_hosts(self, hostname, fqdn):
-        pf_utils.sync_hosts()
+    # -- passwords --------------------------------------------------------
 
     def set_passwd(self, user, passwd, hashed=False):
-        """
-        Set the password for a user
-        Stored as bcrypt has in config.xml
-        """
-
-        # Check if name is empty
-        if user in [None, ""]:
-            LOG.info("Unable to set password, user name cannot be empty")
-            return False
-
-        # Check if user exists
-        users = pf_utils.get_config_elements(Distro.user_node)
-        node = None
-        for u in users:
-            if u["name"] == user:
-                node = u
-                break
-        if node is None:
-            LOG.info("User %s does not exist", user)
-            return False
-
-        # Set password
         if hashed:
-            # Check if password is bcrypt format
-            if passwd.startswith("$2"):
-                node["bcrypt-hash"] = passwd
-                pf_utils.replace_config_element(Distro.user_node, "name", user, node)
-            else:
-                LOG.info("Invalid bcrypt hash for user %s, skipping", user)
+            field = _hash_field(passwd)
+            if not field:
+                LOG.warning(
+                    "Not setting password for %s: pfSense accepts only bcrypt"
+                    " or SHA-512 hashes",
+                    user,
+                )
                 return False
+            value = passwd
         else:
-            # Generate bcrypt hash of user password
-            node["bcrypt-hash"] = bcrypt.hashpw(str(passwd).encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+            result = php_result(run_php(_HASH_PHP, data=str(passwd)))
+            field, value = next(iter(result.items()))
 
-            pf_utils.replace_config_element(Distro.user_node, "name", user, node)
-
-        # Write users and groups from config to system
-        pf_utils.sync_users_groups()
+        with PfSenseConfig("cloud-init: set password for %s" % user) as cfg:
+            node = self._find(cfg, "user", user)
+            if node is None:
+                LOG.warning("Unable to set password: no user %s", user)
+                return False
+            self._set_hash(cfg, node, field, value)
+        _apply_accounts()
         return True
-
-    def chpasswd(self, plist_in, hashed):
-        name, password = plist_in
-        self.set_passwd(name, password, hashed)
 
     def lock_passwd(self, name):
-        """
-        Lock a user's password, effectively disabling the account.
-        Implemented on pfSense by the <disabled> element in the user's configuration
-        """
+        """Disable password login for ``name`` but keep the account."""
+        with PfSenseConfig("cloud-init: lock password for %s" % name) as cfg:
+            user = self._find(cfg, "user", name)
+            if user is None:
+                LOG.warning("Unable to lock password: no user %s", name)
+                return
+            field, value = self._current_hash(user)
+            if value and value.startswith(LOCKED_PREFIX):
+                return
+            self._set_hash(
+                cfg,
+                user,
+                field or "bcrypt-hash",
+                LOCKED_PREFIX + (value or ""),
+            )
+        _apply_accounts()
 
-        # Check if name is empty
-        if name in [None, ""]:
-            LOG.info("Unable to lock passwd, user name cannot be empty")
-            return False
-
-        # Check if user exists
-        users = pf_utils.get_config_elements(Distro.user_node)
-        node = None
-        for u in users:
-            if u["name"] == name:
-                node = u
-                break
-
-        if node is None:
-            LOG.info("User %s does not exist", name)
-            return False
-
-        # Lock user password
-        node["disabled"] = ""
-        pf_utils.replace_config_element(Distro.user_node, "name", name, node)
-
-        # Write users and groups from config to system
-        pf_utils.sync_users_groups()
-        return True
+    def unlock_passwd(self, name: str):
+        with PfSenseConfig("cloud-init: unlock password for %s" % name) as cfg:
+            user = self._find(cfg, "user", name)
+            if user is None:
+                LOG.warning("Unable to unlock password: no user %s", name)
+                return
+            field, value = self._current_hash(user)
+            if not value or not value.startswith(LOCKED_PREFIX):
+                return
+            if value == LOCKED_PREFIX:
+                LOG.warning(
+                    "Not unlocking %s: there is no password to unlock", name
+                )
+                return
+            self._set_hash(cfg, user, field, value[len(LOCKED_PREFIX) :])
+        _apply_accounts()
 
     def expire_passwd(self, user):
-        self.lock_passwd(user)
+        LOG.warning(
+            "Not expiring the password for %s: pfSense has no forced"
+            " password change",
+            user,
+        )
 
-    def unlock_passwd(self, name):
+    # -- network ----------------------------------------------------------
+
+    def generate_fallback_config(self):
+        """Never render a generated fallback network config on pfSense.
+
+        cloud-init falls back to "DHCP on the first NIC" when the datasource
+        provides no network config, for example if the NoCloud seed isn't
+        found on some boot. Rendering that into config.xml would drop every
+        other interface assignment. pfSense already has a working config of
+        its own, so leave it alone.
         """
-        Unlock a user's password, effectively enabling the account.
-        Implemented on pfSense by removing the <disabled> element from the user's configuration
-        """
+        LOG.warning(
+            "No network config from the datasource; leaving pfSense's"
+            " interface config unchanged"
+        )
+        return None
 
-        # Check if name is empty
-        if name in [None, ""]:
-            LOG.info("Unable to unlock passwd, user name cannot be empty")
-            return False
+    # -- hostname ---------------------------------------------------------
 
-        # Check if user exists and is locked
-        users = pf_utils.get_config_elements(Distro.user_node)
-        node = None
-        for u in users:
-            if u["name"] == name and u.get("disabled"):
-                node = u
-                break
+    def _write_hostname(self, hostname, filename):
+        host, _, domain = str(hostname).partition(".")
+        with PfSenseConfig("cloud-init: set hostname %s" % hostname) as cfg:
+            cfg.set_text("system/hostname", host)
+            if domain:
+                cfg.set_text("system/domain", domain)
 
-        if node is None:
-            LOG.info("User %s does not exist or is not locked.", name)
-            return False
+    def _read_hostname(self, filename, default=None):
+        try:
+            cfg = PfSenseConfig("cloud-init: read hostname")
+        except PfSenseConfigError:
+            return default
+        return cfg.get_text("system/hostname") or default
 
-        # Unlock user password
-        del node["disabled"]
-        pf_utils.replace_config_element(Distro.user_node, "name", name, node)
-
-        # Write users and groups from config to system
-        pf_utils.sync_users_groups()
-        return True
-
-    def add_user(self, name, **kwargs):
-        """
-        Add a user to the system
-        Users are stored within the pfsense/system element as a new user entry
-
-        Supported user properties:
-        - gecos: User description
-        - lock_passwd: Lock user password
-        - expiredate: User expiration date (YYYY-MM-DD)
-        - groups: List of groups to add user to
-        - name: User name
-        - groups[list]: List of groups to add user to
-        - plain_text_passwd: Plaintext password
-        - hashed_passwd: bcrypt hashed password
-        - passwd bcrypt hashed password
-
-        Pending:
-        - ssh_authorized_keys
-        """
-
-        # Check if name is empty
-        if name in [None, ""]:
-            LOG.info("Unable to create user, name cannot be empty")
-            return False
-
-        # Check if user already exists
-        users = pf_utils.get_config_elements(Distro.user_node)
-        if [u for u in users if u["name"] == name]:
-            LOG.info("User %s already exists, skipping.", name)
-            return False
-
-        # Get next available uid
-        # - Take the first element, there should only be one
-        uid = pf_utils.get_config_values(Distro.next_uid_node)[0]
-
-        # Create new user
-        user = {}
-        user["name"] = name
-        user["uid"] = uid
-        user["scope"] = "user"
-
-        # Increment next uid tracker
-        pf_utils.set_config_value(Distro.next_uid_node, str(int(uid) + 1))
-
-        # Parse user properties
-        for key, val in kwargs.items():
-            if key == "gecos":
-                user["descr"] = val
-            elif key == "expiredate":
-                date_obj= datetime.strptime(val, "%Y-%m-%d")
-                formatted_date = date_obj.strftime("%d/%m/%Y")
-                user["expires"] = formatted_date
-
-        # Add user to system element
-        pf_utils.append_config_element(Distro.user_node, user)
-
-        # Parse remaining user properties
-        for key, val in kwargs.items():
-            if key == "groups":
-                if not isinstance(val, list):
-                    val = [val]
-                for group in val:
-                    if not self._add_user_to_group(uid, group):
-                        LOG.warning("Unable to add user '%s' to group '%s - group does not exist'", name, group)
-            elif key == "passwd":
-
-                # This doesn't seem to be implemented in the
-                # Distro class - handling here
-                self.set_passwd(name, val, hashed=True)
-
-        # Write users and groups from config to system
-        pf_utils.sync_users_groups()
-        return True
+    def _apply_hostname(self, hostname):
+        php_apply(
+            "system_hostname_configure();\nsystem_hosts_generate();",
+            includes=["system.inc"],
+        )

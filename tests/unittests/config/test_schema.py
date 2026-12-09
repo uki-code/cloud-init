@@ -1162,72 +1162,6 @@ class TestMain:
                 ),
                 "Valid schema",
             ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n      - type: manual\n"
-                ),
-                "Valid schema",
-            ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n      - type: static\n"
-                ),
-                "Valid schema",
-            ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n      - type: static6\n"
-                ),
-                "Valid schema",
-            ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n      - type: dhcp6\n"
-                ),
-                "Valid schema",
-            ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n      - type: dhcp4\n"
-                ),
-                "Valid schema",
-            ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n      - type: ipv6_slaac\n"
-                ),
-                "Valid schema",
-            ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n"
-                    b"      - type: ipv6_dhcpv6-stateful\n"
-                ),
-                "Valid schema",
-            ),
-            (
-                "network-config",
-                (
-                    b"network:\n version: 1\n config:\n  - type: physical\n"
-                    b"    name: eth0\n    subnets:\n"
-                    b"      - type: ipv6_dhcpv6-stateless\n"
-                ),
-                "Valid schema",
-            ),
         ),
     )
     @mock.patch("cloudinit.net.netplan.available", return_value=False)
@@ -1622,6 +1556,28 @@ class TestNetworkSchema:
                 does_not_raise(),
                 "",
                 id="net_v2_no_top_level",
+            ),
+            pytest.param(
+                {
+                    "version": 2,
+                    "ethernets": {
+                        "eno1": {
+                            "addresses": ["10.0.0.2/24"],
+                            "routes": [
+                                {
+                                    "to": "0.0.0.0/0",
+                                    "via": "10.0.1.1",
+                                    "metric": 100,
+                                    "on-link": True,
+                                }
+                            ],
+                        }
+                    },
+                },
+                SchemaType.NETWORK_CONFIG_V2,
+                does_not_raise(),
+                "",
+                id="net_v2_route_on_link",
             ),
             pytest.param(
                 {

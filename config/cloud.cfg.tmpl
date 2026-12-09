@@ -1,7 +1,7 @@
 ## template:jinja
 # The top level settings are used as module
 # and base configuration.
-{% set is_bsd = variant in ["dragonfly", "freebsd", "netbsd", "openbsd"] %}
+{% set is_bsd = variant in ["dragonfly", "freebsd", "netbsd", "openbsd", "pfsense"] %}
 {% set is_rhel = variant in ["almalinux", "centos", "cloudlinux", "eurolinux",
                              "miraclelinux", "rhel", "rocky", "virtuozzo"] %}
 {% set gecos = ({"amazon": "EC2 Default User", "azurelinux": "Azure Linux",
@@ -9,7 +9,8 @@
                  "dragonfly": "DragonFly", "freebsd": "FreeBSD",
                  "mariner": "MarinerOS", "rhel": "Cloud User",
                  "netbsd": "NetBSD", "openbsd": "openBSD",
-                 "openmandriva": "OpenMandriva admin", "photon": "PhotonOS",
+                 "openmandriva": "OpenMandriva admin", "pfsense": "pfSense",
+                 "photon": "PhotonOS",
                  "ubuntu": "Ubuntu", "unknown": "Ubuntu"}) %}
 {% set groups = ({"alpine": "adm, wheel", "aosc": "wheel", "arch": "wheel, users",
                   "azurelinux": "wheel",
@@ -35,12 +36,18 @@ syslog_fix_perms: root:root
 # A set of users which may be applied and/or used by various modules
 # when a 'default' entry is found it will reference the 'default_user'
 # from the distro configuration specified below
+{% if variant == "pfsense" %}
+# pfSense: create only the users that user-data asks for. A default user
+# would be added on every new instance whose user-data has no "users".
+users: []
+{% else %}
 users:
 {% if variant == "photon" %}
   - name: root
     lock_passwd: false
 {% else %}
   - default
+{% endif %}
 {% endif %}
 
 {% if variant == "photon" %}
@@ -52,7 +59,7 @@ manage_etc_hosts: false
 
 # If this is set, 'root' will not be able to ssh in and they
 # will get a message to login instead as the default $user
-{% if variant in ["freebsd", "photon"] %}
+{% if variant in ["freebsd", "photon", "pfsense"] %}
 disable_root: false
 {% else %}
 disable_root: true
@@ -111,6 +118,15 @@ disable_vmware_customization: false
 
 # The modules that run in the 'init' stage
 cloud_init_modules:
+{% if variant == "pfsense" %}
+  - seed_random
+  - bootcmd
+  - write_files
+  - set_hostname
+  - update_hostname
+  - users_groups
+  - set_passwords
+{% else %}
 {% if variant not in ["netbsd"] %}
   - seed_random
 {% endif %}
@@ -137,9 +153,13 @@ cloud_init_modules:
   - users_groups
   - ssh
   - set_passwords
+{% endif %}
 
 # The modules that run in the 'config' stage
 cloud_config_modules:
+{% if variant == "pfsense" %}
+  - runcmd
+{% else %}
 {% if variant in ["ubuntu"] %}
   - wireguard
 {% endif %}
@@ -186,9 +206,20 @@ cloud_config_modules:
 {% if variant in ["debian", "ubuntu", "unknown"] %}
   - byobu
 {% endif %}
+{% endif %}
 
 # The modules that run in the 'final' stage
 cloud_final_modules:
+{% if variant == "pfsense" %}
+  - write_files_deferred
+  - scripts_vendor
+  - scripts_per_once
+  - scripts_per_boot
+  - scripts_per_instance
+  - scripts_user
+  - final_message
+  - power_state_change
+{% else %}
   - package_update_upgrade_install
 {% if variant in ["debian", "ubuntu", "unknown"] %}
   - fan
@@ -220,6 +251,7 @@ cloud_final_modules:
   - phone_home
   - final_message
   - power_state_change
+{% endif %}
 
 # System and/or distro specific settings
 # (not accessible to handlers/transforms)
@@ -227,7 +259,7 @@ system_info:
   # This will affect which distro class gets used
 {% if variant in ["alpine", "amazon", "aosc", "arch", "azurelinux", "debian", "fedora",
                   "freebsd", "gentoo", "mariner", "netbsd", "openbsd",
-                  "OpenCloudOS", "openeuler", "openmandriva", "photon", "suse",
+                  "OpenCloudOS", "openeuler", "openmandriva", "pfsense", "photon", "suse",
                   "TencentOS", "ubuntu"] or is_rhel %}
   distro: {{ variant }}
 {% elif variant == "dragonfly" %}
@@ -296,7 +328,7 @@ system_info:
 {% elif variant == "fedora" %}
   network:
     renderers: ['netplan', 'network-manager', 'networkd', 'sysconfig', 'eni']
-{% elif variant in ["freebsd", "netbsd", "openbsd"] %}
+{% elif variant in ["freebsd", "netbsd", "openbsd", "pfsense"] %}
   network:
     renderers: ['{{ variant }}']
 {% elif variant in ["azurelinux", "mariner", "photon"] %}

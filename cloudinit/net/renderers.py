@@ -6,12 +6,12 @@ from cloudinit.net import (
     RendererNotFoundError,
     eni,
     freebsd,
-    pfsense,
     netbsd,
     netplan,
     network_manager,
     networkd,
     openbsd,
+    pfsense,
     renderer,
     sysconfig,
 )

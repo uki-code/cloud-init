@@ -34,7 +34,7 @@ import subprocess
 import sys
 import time
 from base64 import b64decode
-from collections import deque
+from collections import deque, namedtuple
 from contextlib import contextmanager, suppress
 from errno import ENOENT
 from functools import lru_cache
@@ -50,7 +50,6 @@ from typing import (
     Generator,
     List,
     Mapping,
-    NamedTuple,
     Optional,
     Sequence,
     Union,
@@ -464,7 +463,11 @@ def is_BSD():
 
 @lru_cache()
 def is_FreeBSD():
-    return system_info()["variant"] == "freebsd"
+    # pfSense is a FreeBSD derivative (system_info()["variant"] == "pfsense"
+    # since --distro=pfsense was wired up) -- is_FreeBSD() means "are we on
+    # a FreeBSD kernel," which pfSense genuinely is. is_PFSense() below is
+    # for call sites that need to distinguish the two specifically.
+    return system_info()["variant"] in ("freebsd", "pfsense")
 
 
 @lru_cache()
@@ -481,10 +484,12 @@ def is_NetBSD():
 def is_OpenBSD():
     return system_info()["variant"] == "openbsd"
 
+
 @lru_cache()
 def is_PFSense():
     name, _, _ = system_info()["dist"]
     return name == "pfsense"
+
 
 def get_cfg_option_bool(yobj, key, default=False):
     if key not in yobj:
@@ -663,6 +668,12 @@ def _get_variant(info):
             variant = "suse"
         else:
             variant = "linux"
+    elif system == "freebsd" and info["dist"][0].lower() == "pfsense":
+        # pfSense reports platform.system() == "FreeBSD" like any other
+        # FreeBSD derivative, so it must be distinguished via the finer-
+        # grained distro name (get_linux_distro()'s pfSense detection)
+        # before falling into the generic FreeBSD bucket below.
+        variant = "pfsense"
     elif system in (
         "windows",
         "darwin",
@@ -1204,10 +1215,10 @@ def dos2unix(contents):
     return contents.replace("\r\n", "\n")
 
 
-class HostnameFqdnInfo(NamedTuple):
-    hostname: str
-    fqdn: str
-    is_default: bool
+HostnameFqdnInfo = namedtuple(
+    "HostnameFqdnInfo",
+    ["hostname", "fqdn", "is_default"],
+)
 
 
 def get_hostname_fqdn(cfg, cloud, metadata_only=False):
@@ -1215,7 +1226,7 @@ def get_hostname_fqdn(cfg, cloud, metadata_only=False):
 
     @param cfg: Dictionary of merged user-data configuration (from init.cfg).
     @param cloud: Cloud instance from init.cloudify().
-    @param metadata_only: Boolean, set True to only query meta-data,
+    @param metadata_only: Boolean, set True to only query cloud meta-data,
         returning None if not present in meta-data.
     @return: a namedtuple of
         <hostname>, <fqdn>, <is_default> (str, str, bool).
