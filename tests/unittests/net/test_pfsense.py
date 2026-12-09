@@ -932,6 +932,7 @@ class TestOverlays:
         with PfSenseConfig("ansible tap", path=path) as cfg:
             _openvpn(cfg)
             br = cfg.find("bridges/bridged")
+            assert br is not None
             cfg.set_child_text(br, "members", br.findtext("members") + ",opt9")
         render(bridged)
         assert read(path).get_text("bridges/bridged/members") == "opt2,opt9"

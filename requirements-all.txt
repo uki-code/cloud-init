@@ -1,2 +1,5 @@
 # This one is currently used only by the CloudSigma and SmartOS datasources.
 pyserial
+
+# Used only by the pfSense distro and network renderer.
+lxml

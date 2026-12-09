@@ -35,7 +35,7 @@ def config(tmp_path, monkeypatch):
                 "priv": "user-shell-access",
             },
         )
-        cfg.commit = lambda: None
+        cfg.commit = lambda: None  # type: ignore[method-assign]
     with open(path, "wb") as f:
         f.write(cfg.serialize())
 

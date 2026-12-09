@@ -19,15 +19,26 @@ file is only committed if something changed, and only if the ``with`` block
 exits without an exception.
 """
 
+from __future__ import annotations
+
 import json
 import logging
 import os
 import tempfile
 from typing import Any, Dict, Iterable, List, Optional, Union
 
-from lxml import etree
-
 from cloudinit import subp
+
+try:
+    from lxml import etree
+except ImportError:
+    # Only pfSense has lxml (the cloud-init-uki port depends on py-lxml).
+    # Elsewhere this module must still import, because cloudinit.net.renderers
+    # loads every renderer: the pfSense renderer then reports itself
+    # unavailable instead of breaking cloud-init.
+    etree = None
+
+HAS_LXML = etree is not None
 
 LOG = logging.getLogger(__name__)
 
@@ -85,6 +96,10 @@ class PfSenseConfig:
         self.path = path or CONFIG_PATH
         self._backup = backup
         self._dirty = False
+        if not HAS_LXML:
+            raise PfSenseConfigError(
+                "Editing pfSense's config.xml needs the lxml Python package"
+            )
         parser = etree.XMLParser(strip_cdata=False, remove_blank_text=False)
         try:
             self.tree = etree.parse(self.path, parser)
@@ -174,7 +189,10 @@ class PfSenseConfig:
         return removed
 
     def append(
-        self, parent: Union[str, etree._Element], tag: str, data: Dict
+        self,
+        parent: Union[str, etree._Element],
+        tag: str,
+        data: Union[Dict, str, None],
     ) -> etree._Element:
         """Append a new ``<tag>`` built from ``data`` under ``parent``.
 

@@ -28,6 +28,7 @@ module = [
     "debconf",
     "httplib",
     "jsonpatch",
+    "lxml.*",
     "paramiko.*",
     "pip.*",
     "pycloudlib.*",
