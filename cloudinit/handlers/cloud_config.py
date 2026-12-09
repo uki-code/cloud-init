@@ -36,6 +36,7 @@ MERGE_HEADER = "Merge-Type"
 # a: 22
 #
 # This gets loaded into yaml with final result {'a': 22}
+DEF_MERGERS = mergers.string_extract_mergers("dict(replace)+list()+str()")
 CLOUD_PREFIX = "#cloud-config"
 JSONP_PREFIX = "#cloud-config-jsonp"
 
@@ -102,9 +103,7 @@ class CloudConfigPartHandler(handlers.Handler):
         all_mergers.extend(mergers_yaml)
         all_mergers.extend(mergers_header)
         if not all_mergers:
-            all_mergers = mergers.string_extract_mergers(
-                "dict(replace)+list()+str()"
-            )
+            all_mergers = DEF_MERGERS
         return (payload_yaml, all_mergers)
 
     def _merge_patch(self, payload):

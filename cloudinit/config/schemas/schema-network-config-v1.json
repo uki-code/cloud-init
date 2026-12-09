@@ -484,8 +484,7 @@
             "static6",
             "ipv6_dhcpv6-stateful",
             "ipv6_dhcpv6-stateless",
-            "ipv6_slaac",
-            "manual"
+            "ipv6_slaac"
           ]
         },
         "control": {

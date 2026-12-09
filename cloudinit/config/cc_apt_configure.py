@@ -147,8 +147,8 @@ def apply_apt(cfg, cloud, gpg):
     _ensure_dependencies(cfg, matcher, cloud)
 
     if util.is_false(cfg.get("preserve_sources_list", False)):
-        keys = add_mirror_keys(cfg, cloud, gpg)
-        generate_sources_list(cfg, release, mirrors, cloud, keys)
+        add_mirror_keys(cfg, cloud, gpg)
+        generate_sources_list(cfg, release, mirrors, cloud)
         rename_apt_lists(mirrors, arch)
 
     try:
@@ -421,15 +421,11 @@ def disable_suites(disabled, src, release) -> str:
     return retsrc
 
 
-def add_mirror_keys(cfg, cloud, gpg) -> Mapping[str, str]:
+def add_mirror_keys(cfg, cloud, gpg):
     """Adds any keys included in the primary/security mirror clauses"""
-    keys = {}
     for key in ("primary", "security"):
         for mirror in cfg.get(key, []):
-            resp = add_apt_key(mirror, cloud, gpg, file_name=key)
-            if resp:
-                keys[f"{key}_key"] = resp
-    return keys
+            add_apt_key(mirror, cloud, gpg, file_name=key)
 
 
 def is_deb822_sources_format(apt_src_content: str) -> bool:
@@ -519,7 +515,7 @@ def get_apt_cfg() -> Dict[str, str]:
     }
 
 
-def generate_sources_list(cfg, release, mirrors, cloud, keys):
+def generate_sources_list(cfg, release, mirrors, cloud):
     """generate_sources_list
     create a source.list file based on a custom or default template
     by replacing mirrors and release in the template"""
@@ -532,7 +528,6 @@ def generate_sources_list(cfg, release, mirrors, cloud, keys):
         aptsrc_file = apt_sources_list
 
     params = {"RELEASE": release, "codename": release}
-    params.update(keys)
     for k in mirrors:
         params[k] = mirrors[k]
         params[k.lower()] = mirrors[k]

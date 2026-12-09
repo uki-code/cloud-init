@@ -34,7 +34,7 @@ import subprocess
 import sys
 import time
 from base64 import b64decode
-from collections import deque
+from collections import deque, namedtuple
 from contextlib import contextmanager, suppress
 from errno import ENOENT
 from functools import lru_cache
@@ -50,7 +50,6 @@ from typing import (
     Generator,
     List,
     Mapping,
-    NamedTuple,
     Optional,
     Sequence,
     Union,
@@ -481,10 +480,6 @@ def is_NetBSD():
 def is_OpenBSD():
     return system_info()["variant"] == "openbsd"
 
-@lru_cache()
-def is_PFSense():
-    name, _, _ = system_info()["dist"]
-    return name == "pfsense"
 
 def get_cfg_option_bool(yobj, key, default=False):
     if key not in yobj:
@@ -583,19 +578,8 @@ def get_linux_distro():
         if distro_name == "rhel":
             distro_name = "redhat"
     elif is_BSD():
-        bsd_distros = {
-            "pfsense": ("/etc/platform", "/etc/version"),
-        }
-        for _, (platform_file, version_file) in bsd_distros.items():
-            if os.path.exists(platform_file) and os.path.exists(version_file):
-                with open(platform_file, "r", encoding="utf-8") as f:
-                    distro_name = f.read().strip().lower()
-                with open(version_file, "r", encoding="utf-8") as f:
-                    distro_version = f.read().strip()
-                break
-        if not (distro_name and distro_version):
-            distro_name = platform.system().lower()
-            distro_version = platform.release()
+        distro_name = platform.system().lower()
+        distro_version = platform.release()
     else:
         dist = ("", "", "")
         try:
@@ -1204,10 +1188,10 @@ def dos2unix(contents):
     return contents.replace("\r\n", "\n")
 
 
-class HostnameFqdnInfo(NamedTuple):
-    hostname: str
-    fqdn: str
-    is_default: bool
+HostnameFqdnInfo = namedtuple(
+    "HostnameFqdnInfo",
+    ["hostname", "fqdn", "is_default"],
+)
 
 
 def get_hostname_fqdn(cfg, cloud, metadata_only=False):
@@ -1215,7 +1199,7 @@ def get_hostname_fqdn(cfg, cloud, metadata_only=False):
 
     @param cfg: Dictionary of merged user-data configuration (from init.cfg).
     @param cloud: Cloud instance from init.cloudify().
-    @param metadata_only: Boolean, set True to only query meta-data,
+    @param metadata_only: Boolean, set True to only query cloud meta-data,
         returning None if not present in meta-data.
     @return: a namedtuple of
         <hostname>, <fqdn>, <is_default> (str, str, bool).

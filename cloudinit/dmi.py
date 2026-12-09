@@ -2,7 +2,8 @@
 import logging
 import os
 import re
-from typing import NamedTuple, Optional
+from collections import namedtuple
+from typing import Optional
 
 from cloudinit import performance, subp
 from cloudinit.util import (
@@ -17,12 +18,8 @@ LOG = logging.getLogger(__name__)
 # Path for DMI Data
 DMI_SYS_PATH = "/sys/class/dmi/id"
 
-
-class KernelNames(NamedTuple):
-    linux: str
-    freebsd: Optional[str]
-    openbsd: Optional[str]
-
+KernelNames = namedtuple("KernelNames", ["linux", "freebsd", "openbsd"])
+KernelNames.__new__.__defaults__ = (None, None, None)
 
 # FreeBSD's kenv(1) and Linux /sys/class/dmi/id/* both use different names from
 # dmidecode. The values are the same, and ultimately what we're interested in.

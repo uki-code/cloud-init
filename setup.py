@@ -180,7 +180,6 @@ ETC = "etc"
 USR_LIB_EXEC = "usr/lib"
 LIB = "lib"
 if os.uname()[0] in ["FreeBSD", "DragonFly", "OpenBSD"]:
-    ETC = "/usr/local/etc"
     USR = "usr/local"
     USR_LIB_EXEC = "usr/local/lib"
 elif os.path.isfile("/etc/redhat-release"):
@@ -330,7 +329,7 @@ requirements = read_requires()
 setuptools.setup(
     name="cloud-init",
     version=get_version(),
-    description="Cloud instance initialization magic",
+    description="Cloud instance initialisation magic",
     author="Scott Moser",
     author_email="scott.moser@canonical.com",
     url="http://launchpad.net/cloud-init/",
