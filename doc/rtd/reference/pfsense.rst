@@ -32,20 +32,26 @@ so each stage is wired into one of pfSense's own hooks. The package that
 installs cloud-init does this (see ``net/cloud-init-uki`` in the UKI ports
 tree):
 
-=================  ==========================================  ===============================================
-Stage              Hook                                        Why there
-=================  ==========================================  ===============================================
-``init-local``     :file:`/etc/rc.custom_boot_early`           Runs before ``rc.bootup`` reads
-                                                               :file:`config.xml`, so the rendered network
-                                                               config is what pfSense boots with. Nothing has
-                                                               to be reloaded.
-``init``           a ``system/shellcmd`` entry                 Runs after interfaces, routes, DNS, ``sshd``
-                                                               and the account sync are up.
-``config``,        :file:`/usr/local/etc/rc.d/cloudinit.sh`    ``rc.start_packages`` runs it late in boot, in
-``final``                                                      parallel with other packages and again on
-                                                               package restarts, so it runs both stages in
-                                                               order, once per boot.
-=================  ==========================================  ===============================================
+.. list-table::
+   :header-rows: 1
+
+   * - Stage
+     - Hook
+     - Why there
+   * - ``init-local``
+     - :file:`/etc/rc.custom_boot_early`
+     - Runs before ``rc.bootup`` reads :file:`config.xml`, so the rendered
+       network config is what pfSense boots with. Nothing has to be
+       reloaded.
+   * - ``init``
+     - a ``system/shellcmd`` entry
+     - Runs after interfaces, routes, DNS, ``sshd`` and the account sync are
+       up.
+   * - ``config``, ``final``
+     - :file:`/usr/local/etc/rc.d/cloudinit.sh`
+     - ``rc.start_packages`` runs it late in boot, in parallel with other
+       packages and again on package restarts, so it runs both stages in
+       order, once per boot.
 
 Each hook calls the stage's ``rc.d`` script with ``onestart``, which keeps
 the usual ``cloud-init.disabled`` and ``kernel_options`` checks.

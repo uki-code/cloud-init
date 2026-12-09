@@ -7,6 +7,9 @@
 # resulting in an unmet dependency issue:
 # https://github.com/pytest-dev/pytest/issues/11104
 pytest!=7.3.2
+# pytest 9 rejects duplicate parametrize IDs, which 24.4.1's tests have in 11
+# modules (collection errors). Upstream fixed those tests after 24.4.1.
+pytest<9
 
 pytest-cov
 pytest-mock
